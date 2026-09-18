@@ -1,0 +1,18 @@
+ssh __AR_ALIAS__ 'sh -s' <<'AGENT_REMOTE_PUBLIC_KEY'
+set -eu
+umask 077
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+file="$HOME/.ssh/authorized_keys"
+touch "$file"
+chmod 600 "$file"
+key=__AR_PUBLIC_KEY__
+if awk -v key=__AR_KEY_BLOB__ -v type=__AR_KEY_TYPE__ '!/^[[:space:]]*#/ { for (i = 2; i <= NF; i++) if ($i == key && $(i-1) == type) found = 1 } END { exit !found }' "$file"; then
+    printf '%s\n' 'This public key is already registered; existing restrictions were preserved.'
+else
+    code=$?
+    [ "$code" -eq 1 ] || exit "$code"
+    printf '\n%s\n' "$key" >> "$file"
+    printf '%s\n' 'Public key appended.'
+fi
+AGENT_REMOTE_PUBLIC_KEY

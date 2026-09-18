@@ -1,0 +1,51 @@
+#!/bin/bash
+#SBATCH --job-name={{JOB_NAME}}
+#SBATCH --partition={{PARTITION}}
+#SBATCH --cpus-per-task={{CPUS}}
+#SBATCH --mem={{MEM}}
+#SBATCH --time={{WALLTIME}}
+{{ACCOUNT_LINE}}{{EXTRA_LINES}}#
+# NOTE: --output/--error are passed on the sbatch COMMAND LINE, not here.
+# Slurm does not expand $HOME (or any variable) inside #SBATCH directives — it
+# takes them literally, fails to create the log file, and kills the job before
+# it runs a single line. That failure looks like "job left the queue before
+# running" with no log to explain it, because the log is exactly what failed.
+
+#
+# agent-remote runner allocation.
+#
+# This job exists to hold a compute node so the agent has somewhere to live that
+# is not the login node. It is deliberately near-idle: it starts runner.py and
+# waits. Actual work (VASP and friends) must be submitted as its own job —
+# the agent's system prompt says so, and this allocation is sized for a shell,
+# not a calculation.
+
+set -u
+
+echo "agent-remote runner job ${SLURM_JOB_ID:-?} on $(hostname) at $(date -Is)"
+echo "cpus=${SLURM_CPUS_PER_TASK:-?} mem={{MEM}} walltime={{WALLTIME}}"
+
+mkdir -p "$HOME/.agent-remote"
+
+# runner.py publishes {node, port, jobId, pid, startedAt, expiresAt} here, on the
+# SHARED filesystem, so the hub can find us from the login node. /tmp is
+# node-local and would be invisible from there.
+ENDPOINT="{{ENDPOINT}}"
+
+cleanup() {
+	echo "job ending at $(date -Is); removing endpoint"
+	rm -f "$ENDPOINT"
+}
+trap cleanup EXIT TERM
+
+# --relay-* appear only for transport = "reverse", where this node accepts no
+# inbound connection and the runner dials the login node itself. runner.py owns
+# that tunnel so the port it publishes always belongs to a live one.
+exec python3 "{{RUNNER_PATH}}" \
+	--port 0 \
+	--bind 127.0.0.1 \
+	--atom-cli "{{AGENT_COMMAND}}" \
+	--endpoint "$ENDPOINT" \
+	--idle-timeout {{IDLE_TIMEOUT}} \
+	--walltime-seconds {{WALLTIME_SECONDS}} \
+	--job-id "${SLURM_JOB_ID:-}"{{RELAY_ARGS}}

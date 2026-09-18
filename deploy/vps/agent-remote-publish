@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Publish a built checkout to the shared read-only tree, then restart every hub.
+#
+# Root-owned and narrow on purpose: scripts/sync-vps.sh runs it through a
+# sudoers rule that permits this one command and nothing else, so a deploy needs
+# no general root on the VPS.
+#
+# Installed by scripts/vps-bootstrap.sh to /usr/local/sbin/agent-remote-publish.
+
+set -euo pipefail
+
+# Which checkout to publish. scripts/vps-bootstrap.sh records it in
+# publish.conf, because sudo strips the caller's environment and there is no
+# sensible guess.
+SOURCE_DIR=""
+if [[ -r /etc/agent-remote/publish.conf ]]; then
+	# shellcheck disable=SC1091
+	source /etc/agent-remote/publish.conf
+fi
+SOURCE_DIR="${AGENT_REMOTE_SOURCE_DIR:-$SOURCE_DIR}"
+SHARED_DIR=/opt/agent-remote/app
+
+[[ $EUID -eq 0 ]] || { echo "agent-remote-publish: must run as root" >&2; exit 1; }
+[[ -n "$SOURCE_DIR" ]] || {
+	echo "agent-remote-publish: no checkout recorded in /etc/agent-remote/publish.conf —" >&2
+	echo "  re-run scripts/vps-bootstrap.sh from the checkout you deploy" >&2
+	exit 1
+}
+
+for required in packages/hub/dist/index.js packages/client/dist/index.html node_modules; do
+	[[ -e "$SOURCE_DIR/$required" ]] || {
+		echo "agent-remote-publish: $SOURCE_DIR/$required is missing — run npm run build first" >&2
+		exit 1
+	}
+done
+
+# ── preflight: every hub's config must load against the code being published ──
+#
+# Publishing is what makes a config unloadable, and Restart=always then turns
+# that into a crash loop — which reads as a broken deploy rather than a config
+# one line out of date. The check below is the same one the hub does at startup,
+# run against the NEW build while the OLD one is still serving, so a config the
+# upgrade would reject costs a refusal naming the file instead of an outage.
+#
+# Run as root with HOME redirected rather than through sudo -u: the source tree
+# lives in one user's home, which the others cannot traverse. Only `~` expansion
+# and the config file itself matter here, and both follow HOME.
+mapfile -t units < <(systemctl list-units --no-legend --plain --all 'agent-remote@*.service' | awk '{print $1}')
+
+NODE_BIN=""
+for candidate in /opt/agent-remote/node/bin/node "$SOURCE_DIR/../.local/node/bin/node" "$(command -v node || true)"; do
+	[[ -n "$candidate" && -x "$candidate" ]] && { NODE_BIN="$candidate"; break; }
+done
+
+if [[ -n "$NODE_BIN" ]] && ((${#units[@]})); then
+	CHECK='try { (await import(process.argv[1])).loadConfig(process.argv[2]); } catch (e) { console.error(e?.message ?? String(e)); process.exit(1); }'
+	rejected=()
+	for unit in "${units[@]}"; do
+		user="${unit#agent-remote@}"
+		user="${user%.service}"
+		config="/home/$user/.agent-remote/config.toml"
+		[[ -f "$config" ]] || continue
+		if ! output=$(HOME="/home/$user" "$NODE_BIN" --input-type=module -e "$CHECK" \
+			"file://$SOURCE_DIR/packages/hub/dist/config.js" "$config" 2>&1); then
+			rejected+=("$user")
+			echo "--- $config would be refused by the new build ---" >&2
+			echo "$output" >&2
+		fi
+	done
+	if ((${#rejected[@]})); then
+		echo "agent-remote-publish: refusing to publish — ${#rejected[@]} hub config(s) would not load: ${rejected[*]}" >&2
+		echo "Nothing was published; the running hubs are untouched. Fix the files above and rerun." >&2
+		exit 1
+	fi
+elif [[ -z "$NODE_BIN" ]]; then
+	echo "agent-remote-publish: no node binary found for the config preflight; publishing unchecked" >&2
+fi
+
+mkdir -p -- "$SHARED_DIR"
+
+# --delete so a source-file deletion actually deploys, and the same exclusions
+# sync-vps.sh already uses. Nothing under the state directories is touched.
+rsync --archive --delete \
+	--exclude=/.git/ \
+	--exclude='*.tsbuildinfo' \
+	--exclude='*.log' \
+	--exclude=/.env \
+	--exclude=/.env.* \
+	-- "$SOURCE_DIR/" "$SHARED_DIR/"
+
+# Root owns it, everyone reads it, nobody but root writes it.
+chown -R root:root "$SHARED_DIR"
+chmod -R u=rwX,go=rX "$SHARED_DIR"
+
+if ((${#units[@]} == 0)); then
+	echo "Published to $SHARED_DIR. No agent-remote@ instances are installed yet."
+	exit 0
+fi
+
+echo "Published to $SHARED_DIR. Restarting: ${units[*]}"
+systemctl restart "${units[@]}"
+
+# Report rather than assume: a hub that fails its config check exits immediately
+# and Restart=always would otherwise hide it behind a restart loop.
+sleep 3
+failed=()
+for unit in "${units[@]}"; do
+	state="$(systemctl is-active "$unit" || true)"
+	printf '  %-32s %s\n' "$unit" "$state"
+	[[ "$state" == "active" ]] || failed+=("$unit")
+done
+if ((${#failed[@]})); then
+	echo "agent-remote-publish: not active after restart: ${failed[*]}" >&2
+	for unit in "${failed[@]}"; do
+		echo "--- journalctl -u $unit -n 20 ---" >&2
+		journalctl -u "$unit" -n 20 --no-pager >&2 || true
+	done
+	exit 1
+fi

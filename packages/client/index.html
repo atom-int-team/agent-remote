@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<!-- viewport-fit=cover is what lets safe-area insets work on a notched phone -->
+		<meta
+			name="viewport"
+			content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+		/>
+		<meta name="color-scheme" content="dark light" />
+		<meta name="theme-color" content="#0d1117" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<!--
+			Not black-translucent: installed to the home screen, iOS lays the web view
+			out at y=0 but sizes it to (screen - top inset), so the difference is left
+			as dead space along the bottom. Measured on an iPhone 16 Pro: screen 874,
+			window 812, a 62pt band below a composer that was already flush with the
+			viewport. "default" keeps the view below the status bar and full height.
+		-->
+		<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+		<meta name="apple-mobile-web-app-title" content="Agent" />
+		<meta name="referrer" content="no-referrer" />
+		<title>agent-remote</title>
+		<link rel="manifest" href="/manifest.webmanifest?v=2" />
+		<link rel="icon" href="/icon-v2-512.png" sizes="512x512" type="image/png" />
+		<link rel="apple-touch-icon" href="/icon-v2-180.png" />
+	</head>
+	<body>
+		<div id="app"></div>
+		<script type="module" src="/src/main.ts"></script>
+	</body>
+</html>

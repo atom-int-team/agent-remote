@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Redeem an enrolment token: create one colleague's account and hub, and hand
+# back what the cluster side needs to finish.
+#
+# This is the FORCED COMMAND behind a restricted key, and it belongs to the
+# unprivileged `agent-enroll` account — NOT to root:
+#
+#   # ~agent-enroll/.ssh/authorized_keys
+#   command="sudo -n /usr/local/sbin/agent-remote-enroll",restrict ssh-ed25519 AAAA… agent-remote-enroll
+#
+# The private half of that key sits on the cluster's shared filesystem, readable
+# by every account there. Hanging it off root would mean dozens of people held a
+# credential that authenticates as root, with only this script's correctness
+# between them and the machine. Hanging it off an account whose sole capability
+# is one sudoers line means a bug here costs an enrolment, not the VPS.
+#
+# Two more rules, both load-bearing:
+#
+#   1. $SSH_ORIGINAL_COMMAND is IGNORED. Nothing the caller says is obeyed.
+#   2. The only input is a token on stdin, and a token says nothing about who
+#      the caller is — it names an account the operator already chose when
+#      minting it. So the worst a thief can do is consume somebody's invitation.
+
+set -euo pipefail
+
+TOKENS=/etc/agent-remote/enroll-tokens
+HUB_SETUP=/opt/agent-remote/app/scripts/hub-setup.sh
+LOG=/var/log/agent-remote-enroll.log
+
+die() { printf 'enroll: %s\n' "$*" >&2; logger -t agent-remote-enroll -- "refused: $*" 2>/dev/null || true; exit 1; }
+
+# Drop one token from the file.
+#
+# grep -v exits 1 when it prints nothing, and printing nothing is the ordinary
+# case here — it happens whenever the token being consumed is the only one left.
+# Under `set -e` that killed this script silently, before it could log or say
+# why. awk has no such behaviour, so use awk.
+consume() {
+	local victim="$1" tmp
+	tmp="$(mktemp)"
+	awk -v h="$victim" 'index($0, h " ") != 1' "$TOKENS" > "$tmp"
+	install -o root -g root -m 0600 "$tmp" "$TOKENS"
+	rm -f "$tmp"
+}
+
+[[ $EUID -eq 0 ]] || die "must run as root"
+[[ -x "$HUB_SETUP" ]] || die "hub-setup is not installed at $HUB_SETUP"
+
+# Read exactly one line, bounded. A forced command's stdin is attacker-supplied.
+IFS= read -r -n 128 -t 30 token < /dev/stdin || die "no token on stdin"
+token="${token//[$'\r\n\t ']/}"
+[[ "$token" =~ ^[A-Za-z0-9]{16,64}$ ]] || die "malformed token"
+
+hash="$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)"
+
+# Look up and consume under a lock: two colleagues redeeming at once must not
+# both win, and a token must not survive its own redemption.
+exec 9>/etc/agent-remote/.enroll.lock
+flock -w 30 9 || die "could not take the enrolment lock"
+
+[[ -s "$TOKENS" ]] || die "no enrolment tokens have been issued"
+
+line="$(grep -m1 "^$hash " "$TOKENS" || true)"
+[[ -n "$line" ]] || die "unknown or already-redeemed token"
+
+read -r _ name cluster_user expiry <<< "$line"
+now="$(date +%s)"
+if (( now > expiry )); then
+	consume "$hash"
+	die "that token expired on $(date -d "@$expiry" '+%F')"
+fi
+
+# Consumed BEFORE provisioning, not after: a token that half-worked must not be
+# replayable. Re-running hub-setup for an existing account is safe and is the
+# documented repair path, so the operator can always reissue.
+consume "$hash"
+
+# sudo strips SSH_CONNECTION from the environment, and `set -u` turns a bare
+# reference to it into a fatal error at exactly the wrong moment — after the
+# token has been consumed and before anything has been provisioned.
+peer="${SSH_CONNECTION:-}"
+printf '%s enrol %s (cluster %s) from %s\n' "$(date -Is)" "$name" "$cluster_user" "${peer%% *}" >> "$LOG" 2>/dev/null || true
+logger -t agent-remote-enroll -- "provisioning $name (cluster $cluster_user)" 2>/dev/null || true
+
+# cd /: this runs from root's home, which the new account cannot traverse, and
+# a relative path there fails as "Permission denied" rather than "not found".
+cd /
+output="$("$HUB_SETUP" "$name" --cluster-user "$cluster_user" --for-enrolment 2>&1)" || {
+	printf '%s\n' "$output" >&2
+	die "provisioning failed for $name"
+}
+
+pubkey="$(cat "/home/$name/.ssh/id_ed25519_agent_remote.pub" 2>/dev/null || true)"
+[[ -n "$pubkey" ]] || die "provisioned $name but found no public key to return"
+
+# A marker line the cluster side parses, then the human-readable block. Keeping
+# the machine-readable part to one prefixed line means the pairing output can
+# change freely without breaking the caller.
+printf 'AGENT_REMOTE_PUBKEY %s\n' "$pubkey"
+printf 'AGENT_REMOTE_NAME %s\n' "$name"
+printf '%s\n' "$output"

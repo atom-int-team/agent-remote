@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Print the pairing URL and QR code for one hub, or list them all.
+#
+#   sudo agent-remote-qr            # which hubs exist
+#   sudo agent-remote-qr anna       # their QR
+#
+# Reprinting is safe and idempotent: it reads the existing token rather than
+# minting one. A hub that finds no token generates one, which would silently
+# unpair every device already paired to it — so this never runs anywhere that
+# could happen, and refuses if the token file is missing.
+
+set -euo pipefail
+
+NODE=/opt/agent-remote/node/bin/node
+HUB=/opt/agent-remote/app/packages/hub/dist/index.js
+
+die() { printf 'agent-remote-qr: %s\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "must run as root (try: sudo $0 $*)"
+[[ -x "$NODE" && -r "$HUB" ]] || die "the shared install is missing — run scripts/vps-bootstrap.sh"
+
+if (($# == 0)); then
+	echo "Hubs on this machine:"
+	shopt -s nullglob
+	found=0
+	for unit in /etc/systemd/system/multi-user.target.wants/agent-remote@*.service; do
+		name="${unit##*agent-remote@}"; name="${name%.service}"
+		home="$(getent passwd "$name" | cut -d: -f6)"
+		url="$(sed -n 's/^public_url = "\(.*\)"/\1/p' "$home/.agent-remote/config.toml" 2>/dev/null | head -1)"
+		printf '  %-14s %-10s %s\n' "$name" "$(systemctl is-active "agent-remote@$name")" "${url:-<no public_url>}"
+		found=1
+	done
+	((found)) || echo "  none — create one with hub-setup.sh"
+	echo
+	echo "Pass a name to print its QR code."
+	exit 0
+fi
+
+NAME="$1"
+[[ "$NAME" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "implausible name \"$NAME\""
+id -u "$NAME" >/dev/null 2>&1 || die "no such account: $NAME"
+
+HOME_DIR="$(getent passwd "$NAME" | cut -d: -f6)"
+[[ -f "$HOME_DIR/.agent-remote/config.toml" ]] || die "$NAME has no hub configured"
+[[ -s "$HOME_DIR/.agent-remote/token" ]] || die "$NAME has no token yet — start agent-remote@$NAME first"
+
+# cd /: runuser keeps the caller's directory, and root's own is unreadable to
+# the target account — the failure then reads as "Permission denied", which
+# sends you looking in entirely the wrong place.
+cd /
+exec runuser -u "$NAME" -- env HOME="$HOME_DIR" USER="$NAME" LOGNAME="$NAME" "$NODE" "$HUB" --print-token

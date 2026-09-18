@@ -1,0 +1,27 @@
+# Site settings for deploy/cluster/enroll.
+#
+# Copy this file beside the published enroll script as enroll.conf and fill it
+# in. It is sourced by the script, so keep to plain KEY=value lines. Every value
+# can also be overridden per run with the matching AGENT_REMOTE_* variable.
+
+# The VPS that runs the hubs, as reachable from the cluster (a name or an IP).
+VPS_HOST=vps.example.org
+
+# The unprivileged enrolment account scripts/vps-bootstrap.sh creates.
+#VPS_USER=agent-enroll
+
+# The enrolment private key. Default: enroll-key beside this file.
+#ENROLL_KEY=
+
+# The VPS's host key, pinned as a known_hosts file. Default: known_hosts beside
+# this file. Seed it from a key you verified by hand, never from a bare scan.
+#KNOWN_HOSTS=
+
+# Optional: an installer for your site's agent binaries, run as the enrolling
+# user. It receives --no-auth when they bring their own credentials and
+# --no-tunnel when they bring their own egress.
+#AGENT_INSTALL=
+
+# Optional: a command that installs shared model credentials for the user.
+# Leave unset and every colleague is told how to sign in with their own account.
+#CREDENTIALS_CMD=

@@ -1,0 +1,66 @@
+# One hub per person, as themselves.
+#
+# The instance name is the unix user: agent-remote@anna runs as anna, reads
+# ~anna/.agent-remote/config.toml, writes ~anna/.agent-remote/sessions, and
+# reaches the cluster through ~anna/.ssh/config. Every isolation property this
+# deployment claims comes from that one substitution — see docs/multi-user.md.
+#
+# Installed by scripts/vps-bootstrap.sh to /etc/systemd/system/.
+
+[Unit]
+Description=agent-remote hub for %i
+Documentation=https://github.com/atom-int-team/agent-remote
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+
+# The code is shared and read-only; only the state directory is per-user. A
+# colleague cannot edit the hub they run, which is the same shape as the codex
+# install on the cluster.
+WorkingDirectory=/opt/agent-remote/app
+ExecStart=/opt/agent-remote/node/bin/node /opt/agent-remote/app/packages/hub/dist/index.js
+
+# Optional, and in systemd's KEY=value form rather than shell (no `export`):
+# provider API keys, and anything else the hub should see in its environment.
+EnvironmentFile=-/home/%i/.agent-remote/hub.env
+
+# No --unsafe-bind: config.toml binds 127.0.0.1 and nginx faces the network.
+Restart=always
+RestartSec=5
+
+# The hub leaves cluster allocations running on shutdown by design, so a restart
+# reattaches rather than requeueing. Give it room to say so before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Agent children run inside this cgroup. systemd's default OOMPolicy is `stop`,
+# so one child OOM-killed by the kernel — a build on a 1 GB VPS is enough —
+# terminates the unit, and Restart=always then brings the hub back with every
+# live session dropped. `continue` keeps one dead child from being an outage.
+#
+# Deliberately no MemoryMax=: it caps this cgroup, and the process the kernel
+# picks may well be the hub rather than the child that grew. MemoryHigh= is also
+# the wrong brake on a swapless host, where throttling anonymous memory has
+# almost nothing to reclaim and stalls instead of slowing down. The real limit
+# is not running builds here at all — see hostResourcesPrompt in the hub.
+OOMPolicy=continue
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-remote@%i
+
+# Deliberately not ProtectHome: the state directory IS $HOME/.agent-remote, and
+# ssh needs ~/.ssh for its key, its known_hosts and its ControlPath sockets.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

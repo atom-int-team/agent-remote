@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Get yourself a hub. Run this on the cluster, as yourself:
+#
+#   <shared-dir>/enroll <token>
+#
+# Ask the owner for a token first. Everything else is automatic: an account and
+# a hub are created for you on the VPS, this script authorises that hub to log
+# in as you, installs the cluster-side runner into your own home, and prints the
+# QR code your phone scans.
+#
+# Nothing here needs the owner to be present, and nothing here gives you — or
+# anybody else — access to their account or anyone else's.
+#
+# The owner publishes this script in a directory every cluster user can read,
+# together with enroll.conf (see enroll.conf.example), the enrolment key, the
+# VPS's pinned host key and a copy of cluster/. docs/multi-user.md, section
+# "Self-service enrolment", has the whole procedure.
+
+set -euo pipefail
+
+SHARE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+die() { printf 'enroll: %s\n' "$*" >&2; exit 1; }
+say() { printf '  %s\n' "$*"; }
+
+# Site settings, written once by the owner. The environment can override each.
+VPS_HOST="" VPS_USER="" ENROLL_KEY="" KNOWN_HOSTS="" AGENT_INSTALL="" CREDENTIALS_CMD=""
+if [ -r "$SHARE/enroll.conf" ]; then
+	# shellcheck disable=SC1091
+	. "$SHARE/enroll.conf"
+fi
+VPS_HOST="${AGENT_REMOTE_VPS_HOST:-$VPS_HOST}"
+# Not root: the key below is readable by every account on this cluster, so it
+# authenticates as an unprivileged user whose one capability is the enrolment
+# command itself.
+VPS_USER="${AGENT_REMOTE_VPS_USER:-${VPS_USER:-agent-enroll}}"
+ENROLL_KEY="${AGENT_REMOTE_ENROLL_KEY:-${ENROLL_KEY:-$SHARE/enroll-key}}"
+KNOWN_HOSTS="${AGENT_REMOTE_KNOWN_HOSTS:-${KNOWN_HOSTS:-$SHARE/known_hosts}}"
+AGENT_INSTALL="${AGENT_REMOTE_AGENT_INSTALL:-$AGENT_INSTALL}"
+CREDENTIALS_CMD="${AGENT_REMOTE_CREDENTIALS_CMD:-$CREDENTIALS_CMD}"
+
+OWN_CREDENTIALS=0
+NO_PROXY_INSTALL=0
+TOKEN=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--own-credentials) OWN_CREDENTIALS=1 ;;
+		--no-proxy)        NO_PROXY_INSTALL=1 ;;
+		--own)             OWN_CREDENTIALS=1; NO_PROXY_INSTALL=1 ;;
+		-h|--help)
+			sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+			echo
+			echo "  --own-credentials  do not install the site's shared model credentials;"
+			echo "                     sign in with your own account instead"
+			echo "  --no-proxy         do not install the site's egress tunnel; only right"
+			echo "                     if your account reaches its provider some other way"
+			echo "  --own              both of the above"
+			exit 0 ;;
+		-*) die "unknown option: $1" ;;
+		*)  [ -z "$TOKEN" ] || die "unexpected argument: $1"; TOKEN="$1" ;;
+	esac
+	shift
+done
+
+[ -n "$VPS_HOST" ] || die "no VPS configured — the owner sets VPS_HOST in $SHARE/enroll.conf"
+
+if [ -z "$TOKEN" ]; then
+	printf 'Enrolment token: '
+	read -r TOKEN
+fi
+[ -n "$TOKEN" ] || die "no token given"
+
+[ -r "$ENROLL_KEY" ] || die "no enrolment key at $ENROLL_KEY — ask the owner"
+[ -r "$KNOWN_HOSTS" ] || die "no pinned host keys at $KNOWN_HOSTS — ask the owner"
+
+# The key is on a shared filesystem and arrives group/other-readable, which
+# OpenSSH refuses to use. Take a private copy rather than trying to chmod
+# somebody else's file.
+KEY_COPY="$(mktemp)"
+trap 'rm -f "$KEY_COPY"' EXIT
+install -m 600 "$ENROLL_KEY" "$KEY_COPY"
+
+# -F /dev/null: your own ~/.ssh/config must not reach this hop. A `Host *` block
+# setting RequestTTY, a ProxyCommand or an IdentityFile is enough to break the
+# enrolment in a way nobody would think to look for — and this connection needs
+# exactly the options below and nothing else.
+#
+# StrictHostKeyChecking=yes with a pinned file: OpenSSH before 7.6 has no
+# accept-new, cluster login nodes often run one that old, and a forced-command
+# key is exactly the thing not to hand to whoever answers the port.
+echo
+echo "Asking the VPS for an account…"
+response="$(printf '%s\n' "$TOKEN" | ssh \
+	-F /dev/null \
+	-i "$KEY_COPY" \
+	-o IdentitiesOnly=yes \
+	-o BatchMode=yes \
+	-o StrictHostKeyChecking=yes \
+	-o UserKnownHostsFile="$KNOWN_HOSTS" \
+	-o ConnectTimeout=20 \
+	"$VPS_USER@$VPS_HOST" 2>&1)" || {
+	printf '%s\n' "$response" >&2
+	die "the VPS refused the enrolment — the token may be used, expired or mistyped"
+}
+
+PUBKEY="$(printf '%s\n' "$response" | sed -n 's/^AGENT_REMOTE_PUBKEY //p' | head -1)"
+NAME="$(printf '%s\n' "$response" | sed -n 's/^AGENT_REMOTE_NAME //p' | head -1)"
+[ -n "$PUBKEY" ] || { printf '%s\n' "$response" >&2; die "the VPS returned no public key"; }
+say "hub created for \"$NAME\""
+
+# ── Let that hub log in as you ───────────────────────────────────────────────
+# You are already authenticated as yourself here, which is the whole reason this
+# can be self-service: nobody has to vouch for who you are.
+mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"
+if grep -qF "$PUBKEY" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
+	say "your authorized_keys already trusts it"
+else
+	cp -p "$HOME/.ssh/authorized_keys" "$HOME/.ssh/authorized_keys.bak-$(date +%Y%m%d-%H%M%S)"
+	printf '\n# agent-remote hub for %s, on the VPS\n%s\n' "$NAME" "$PUBKEY" >> "$HOME/.ssh/authorized_keys"
+	say "authorised the hub in your ~/.ssh/authorized_keys"
+fi
+
+# ── The cluster side of the agent ────────────────────────────────────────────
+# Copied from the shared tree rather than pushed from the VPS, so this needs no
+# second round trip and works before the hub has ever logged in.
+mkdir -p "$HOME/.agent-remote/bin"
+installed=0
+for f in runner.py codex-rpc-shim.py codex-threads.py pi-threads.py; do
+	if [ -r "$SHARE/cluster/$f" ]; then
+		install -m 755 "$SHARE/cluster/$f" "$HOME/.agent-remote/bin/$f"
+		installed=$((installed + 1))
+	fi
+done
+say "installed $installed cluster-side file(s) into ~/.agent-remote/bin"
+
+# ── The agent itself, and its credentials ────────────────────────────────────
+# Both are site-specific, so both are hooks the owner names in enroll.conf:
+#   AGENT_INSTALL    installs the agent binaries into your home. It is passed
+#                    --no-auth when you bring your own credentials and
+#                    --no-tunnel when you bring your own egress.
+#   CREDENTIALS_CMD  installs the site's shared model credentials, if any.
+# Whose credentials you use, and how you reach the provider, are separate
+# choices — installing shared ones anyway would quietly put you on somebody
+# else's account.
+INSTALL_ARGS=""
+[ "$OWN_CREDENTIALS" -eq 1 ] && INSTALL_ARGS="$INSTALL_ARGS --no-auth"
+[ "$NO_PROXY_INSTALL" -eq 1 ] && INSTALL_ARGS="$INSTALL_ARGS --no-tunnel"
+
+if [ -n "$AGENT_INSTALL" ] && [ -x "$AGENT_INSTALL" ]; then
+	echo
+	echo "Installing the agent…"
+	# shellcheck disable=SC2086 - deliberately word-split: it is a flag list.
+	"$AGENT_INSTALL" $INSTALL_ARGS \
+		|| say "the agent install reported a problem — see above"
+fi
+
+if [ "$OWN_CREDENTIALS" -eq 1 ] || [ -z "$CREDENTIALS_CMD" ]; then
+	echo
+	say "Sign in to the agent yourself, here on the cluster:"
+	say ""
+	say "    pi                 then type  /login"
+	say "    codex login"
+	say ""
+	say "An OAuth sign-in redirects to a fixed port on localhost of the machine"
+	say "that runs it. From your own laptop, forward that port first and open the"
+	say "printed URL in your local browser — for example, for OpenAI:"
+	say ""
+	say "    ssh -L 1455:localhost:1455 <this-cluster>"
+	say ""
+	say "An API key works instead of OAuth: export it (ANTHROPIC_API_KEY,"
+	say "OPENAI_API_KEY, …) in ~/.bashrc — allocations inherit your environment."
+	say "Set a default model too, or the agent falls back to a provider you have"
+	say "no key for."
+elif [ -x "$CREDENTIALS_CMD" ]; then
+	"$CREDENTIALS_CMD" >/dev/null 2>&1 \
+		&& say "model credentials installed" \
+		|| say "could not install model credentials — run $CREDENTIALS_CMD"
+fi
+
+if [ "$NO_PROXY_INSTALL" -eq 1 ]; then
+	say "The site's egress tunnel was skipped (--no-proxy): your account must reach"
+	say "its model provider from this cluster some other way."
+fi
+
+# ── Pairing ──────────────────────────────────────────────────────────────────
+echo
+printf '%s\n' "$response" | grep -v '^AGENT_REMOTE_'
+echo
+echo "Scan the code above with your phone, then Add to Home Screen."
+echo "That URL and token are yours; nobody else can use them."

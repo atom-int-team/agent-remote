@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Mint a one-time enrolment token for one named colleague.
+#
+#   sudo agent-remote-enroll-token anna --cluster-user anna
+#
+# Hand the printed token over however you like. The colleague redeems it from
+# the cluster whenever they get round to it — you do not need to be present, and
+# you never give anybody root.
+#
+# The token is bound to the account name HERE, at mint time. That is the whole
+# security argument: the enrolment key on the cluster is shared and cannot
+# identify its caller, so nothing the caller says about who they are is trusted.
+# All they can do is redeem a token you already issued, for the name you already
+# chose.
+
+set -euo pipefail
+
+TOKENS=/etc/agent-remote/enroll-tokens
+DEFAULT_TTL_DAYS=14
+
+# Where colleagues find the enrol script on the cluster, for the instruction
+# printed below. Set it once in /etc/agent-remote/enroll.conf, for example:
+#   ENROLL_COMMAND=/shared/agent-remote/enroll
+ENROLL_COMMAND="<shared-dir-on-the-cluster>/enroll"
+if [[ -r /etc/agent-remote/enroll.conf ]]; then
+	# shellcheck disable=SC1091
+	source /etc/agent-remote/enroll.conf
+fi
+
+NAME=""
+CLUSTER_USER=""
+TTL_DAYS="$DEFAULT_TTL_DAYS"
+
+usage() {
+	cat <<'USAGE'
+Usage: sudo agent-remote-enroll-token <name> [--cluster-user USER] [--days N]
+
+  <name>            unix account and subdomain label to create on redemption
+  --cluster-user    their account on the cluster (default: <name>)
+  --days N          validity, default 14
+  --list            show outstanding tokens (hashes only, never the secrets)
+  --revoke <name>   drop every unredeemed token for that name
+USAGE
+}
+
+case "${1:-}" in
+	-h|--help) usage; exit 0 ;;
+	--list)
+		[[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+		if [[ ! -s "$TOKENS" ]]; then echo "no outstanding tokens"; exit 0; fi
+		printf '%-16s %-16s %s\n' NAME CLUSTER-USER EXPIRES
+		while read -r _hash name cluster_user expiry; do
+			[[ "$_hash" == \#* || -z "$_hash" ]] && continue
+			printf '%-16s %-16s %s\n' "$name" "$cluster_user" "$(date -d "@$expiry" '+%F %T' 2>/dev/null || echo "$expiry")"
+		done < "$TOKENS"
+		exit 0
+		;;
+	--revoke)
+		[[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+		victim="${2:?--revoke needs a name}"
+		tmp="$(mktemp)"
+		awk -v v="$victim" '$1 ~ /^#/ || $2 != v' "$TOKENS" > "$tmp" 2>/dev/null || true
+		install -o root -g root -m 0600 "$tmp" "$TOKENS"
+		rm -f "$tmp"
+		echo "revoked every unredeemed token for $victim"
+		exit 0
+		;;
+esac
+
+NAME="${1:-}"; shift || true
+while (($#)); do
+	case "$1" in
+		--cluster-user) CLUSTER_USER="${2:?--cluster-user needs a value}"; shift 2 ;;
+		--days)         TTL_DAYS="${2:?--days needs a value}"; shift 2 ;;
+		*) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+[[ $EUID -eq 0 ]] || { echo "agent-remote-enroll-token: must run as root" >&2; exit 1; }
+[[ -n "$NAME" ]] || { usage >&2; exit 2; }
+[[ "$NAME" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || {
+	echo "agent-remote-enroll-token: <name> must be a lowercase DNS label (got \"$NAME\")" >&2
+	exit 2
+}
+[[ "$TTL_DAYS" =~ ^[0-9]+$ ]] || { echo "--days must be a number" >&2; exit 2; }
+CLUSTER_USER="${CLUSTER_USER:-$NAME}"
+[[ "$CLUSTER_USER" =~ ^[a-zA-Z0-9._-]{1,32}$ ]] || {
+	echo "agent-remote-enroll-token: implausible cluster user \"$CLUSTER_USER\"" >&2
+	exit 2
+}
+
+install -d -o root -g root -m 0755 /etc/agent-remote
+touch "$TOKENS"; chown root:root "$TOKENS"; chmod 0600 "$TOKENS"
+
+# Only the HASH is stored. A stolen token file is then useless for redeeming,
+# and there is no copy of the secret anywhere but in the colleague's hands.
+token="$(head -c 32 /dev/urandom | base64 | tr -d '=+/' | cut -c1-32)"
+hash="$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)"
+expiry=$(( $(date +%s) + TTL_DAYS * 86400 ))
+
+printf '%s %s %s %s\n' "$hash" "$NAME" "$CLUSTER_USER" "$expiry" >> "$TOKENS"
+
+cat <<EOM
+
+Enrolment token for $NAME (cluster account $CLUSTER_USER)
+Valid until $(date -d "@$expiry" '+%F %T')
+
+  $token
+
+Give them this token and one line to run on the cluster:
+
+  $ENROLL_COMMAND $token
+
+It works exactly once.
+EOM

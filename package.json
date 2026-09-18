@@ -1,0 +1,21 @@
+{
+	"name": "agent-remote",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Drive a coding agent from any browser — on a VPS, a workstation, or inside a Slurm allocation.",
+	"license": "MIT",
+	"type": "module",
+	"workspaces": [
+		"packages/hub",
+		"packages/client"
+	],
+	"engines": {
+		"node": ">=20"
+	},
+	"scripts": {
+		"build": "npm run build --workspace packages/client && npm run build --workspace packages/hub",
+		"dev": "npm run dev --workspace packages/hub",
+		"start": "node packages/hub/dist/index.js",
+		"typecheck": "tsc -b packages/hub packages/client"
+	}
+}

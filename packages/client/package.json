@@ -1,0 +1,20 @@
+{
+	"name": "@agent-remote/client",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Mobile-first PWA for driving a coding agent from any browser.",
+	"scripts": {
+		"build": "vite build && node scripts/precompress.mjs",
+		"dev": "vite",
+		"preview": "vite preview"
+	},
+	"devDependencies": {
+		"typescript": "^5.7.2",
+		"vite": "^6.0.3"
+	},
+	"dependencies": {
+		"jsqr": "^1.4.0",
+		"katex": "^0.16.47"
+	}
+}

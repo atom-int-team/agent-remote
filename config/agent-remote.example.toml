@@ -1,0 +1,373 @@
+# agent-remote configuration.
+#
+# Copy to ~/.agent-remote/config.toml and edit. NEVER commit a filled-in copy:
+# it names your hosts, and may hold your token.
+#
+#   mkdir -p ~/.agent-remote && cp config/agent-remote.example.toml ~/.agent-remote/config.toml
+#
+# Almost everything below is optional. The whole of a working single-machine
+# config is:
+#
+#   [llm]
+#   proxy = false
+#
+#   [agents.my-agent]
+#   command = ["/usr/local/bin/my-agent", "--mode", "rpc"]
+#
+#   [hosts.here]
+#   runner = "local"
+#   agent  = "my-agent"
+
+[server]
+# Loopback by default. Binding anything else requires the explicit --unsafe-bind
+# flag; the recommended exposure is Tailscale/WireGuard, or nginx + TLS.
+bind = "127.0.0.1"
+port = 8080
+
+# If omitted, a random token is generated on first run, written to
+# ~/.agent-remote/token and printed with a QR code. There is no "no auth" mode.
+# token = "..."
+
+# The origin a client opens, when that is not what the hub binds. Behind nginx or
+# any other terminator the two differ in scheme, host AND port, so the pairing
+# URL cannot be derived from the listener — --print-token would draw a QR code
+# for http://<some-local-address>:<private-port>, which is reachable from
+# nowhere. Nothing is bound or dialled; this only decides what the QR encodes.
+#
+# public_url = "https://anna.agent.example.org:8443"
+
+
+# ── The model key ─────────────────────────────────────────────────────────────
+
+[llm]
+# false — the hub injects nothing and the agent uses whatever credentials it
+#         already has. Right whenever the agent runs somewhere you trust with a
+#         key, which includes every runner = "local" deployment.
+# true  — the hub proxies model traffic and holds the key. For an agent running
+#         somewhere you would rather not store one, or with no outbound
+#         internet: it is pointed at a loopback port that is an `ssh -R` forward
+#         back to the hub, and the far side stores only a placeholder.
+proxy = false
+#
+# Leaving the [llm] table out entirely is NOT the same as proxy = false: with no
+# table at all the default is proxy = TRUE, which hands every agent a placeholder
+# key and a proxy address. Say which one you mean.
+
+# Everything below applies only when proxy = true.
+#
+# provider    which provider the cluster-side override redirects. A model from
+#             any OTHER provider goes out directly, on whatever credentials are
+#             there — legitimate, but the hub warns, because it is otherwise
+#             invisible until a turn fails with an auth error nobody can place.
+# api_key_env name of the environment variable holding the real key ON THE HUB.
+# proxy_port  port the proxy listens on, and the port it is exposed as on the
+#             far side via `ssh -R`.
+# upstream    only change this if you front the API with your own gateway.
+#
+# provider    = "anthropic"
+# api_key_env = "ANTHROPIC_API_KEY"
+# proxy_port  = 8787
+# upstream    = "https://api.anthropic.com"
+
+# Deployment-wide fallback for the model new sessions START on. Applies only to
+# an agent with no `model` of its own, so naming one here cannot quietly
+# retarget an agent that came with a default.
+#
+# A starting point, not a lock: the app's model bar switches a running session
+# onto any model the agent reports, and can remember the choice for a
+# host-and-agent pair. Those choices live in ~/.agent-remote/model-prefs.json —
+# the hub never writes THIS file, so your comments survive.
+#
+# Resolution, most specific first:
+#   the session's own pin → model-prefs.json for its host+agent →
+#   [agents.x] model → [hosts.x] model → this
+#
+# model = "anthropic/claude-sonnet-4-20250514"
+
+
+# ── Agents ────────────────────────────────────────────────────────────────────
+# What "run an agent" means. The hub's coupling to an agent is the RPC subset in
+# docs/protocol.md §3 and nothing else, so anything satisfying it is a drop-in.
+#
+# `pi` and `codex` are BUILT IN and need no block here — see
+# builtinAgents() in packages/hub/src/agents.ts for exactly what they expand to.
+# A block for one of them refines the built-in rather than replacing it.
+#
+# Any other Pi-family build — a fork, or a rebranded one keeping its sessions
+# somewhere else — is declared under its own name, the same way:
+#
+# [agents.my-pi]
+# command     = ["~/.local/bin/my-pi", "--mode", "rpc"]
+#
+# The *_args groups are appended to `command` with placeholders substituted, and
+# A GROUP WHOSE PLACEHOLDERS DO NOT ALL RESOLVE IS DROPPED WHOLE — which is how
+# a flag never arrives without the value it introduces. Placeholders: {model}
+# (the full provider/id[:level] pin), {model_id}, {provider}, {model_pin},
+# {reasoning}, {resume}, {system_prompt}.
+#
+# model_args         = ["--model", "{model}"]
+# resume_args        = ["--session", "{resume}"]     # §3.1: MUST rehydrate a
+#                                                    # prior conversation, or a
+#                                                    # walltime handover goes
+#                                                    # from invisible to amnesiac
+# system_prompt_args = ["--append-system-prompt", "{system_prompt}"]
+# ssh_targets = true   # hub-side SSH assistant; requires system_prompt_args.
+#                      # Defaults to true for pi, false for other agents.
+#
+# Write a list of lists where two groups are independently optional. This is the
+# built-in codex definition, whose --reasoning must vanish when no level was
+# chosen while --model stays:
+#
+# model_args = [["--model", "{model_id}"], ["--reasoning", "{reasoning}"]]
+#
+# model            what fresh sessions on this agent start on
+# models           picker choices for an agent that cannot enumerate its own.
+#                  Administrator configuration, merged BEHIND whatever the agent
+#                  reports, never over it.
+# reasoning_levels levels to offer when the agent does not advertise its own;
+#                  also the allowlist a reasoning switch is checked against
+# history          "codex" or "pi" — the agent's native saved-history format.
+#                  Readers: cluster/codex-threads.py and cluster/pi-threads.py.
+#                  Multiple agents on one host appear together in Browse history.
+# history_path     that reader script, on the far side
+# history_dirs     session directories the "pi" reader scans instead of Pi's own.
+#                  A Pi-family build keeps its sessions under its own config
+#                  directory, and the reader runs over a bare ssh command with
+#                  none of the agent's environment to find them by. Without this
+#                  a renamed build's existing conversations simply do not appear.
+
+
+# ── Hosts ─────────────────────────────────────────────────────────────────────
+# One [hosts.<name>] block per machine. <name> is what shows up in the app.
+
+[hosts.here]
+# "local" — the agent runs on the hub itself. The simplest deployment, and the
+#           one to start with. Needs no ssh_alias.
+# "login" — the agent runs on the host behind ssh_alias.
+# "slurm" — the agent runs on a compute node inside an allocation. Required
+#           wherever login-node memory is capped. See docs/clusters.md.
+runner = "local"
+
+# The DEFAULT agent for new sessions here, and it falls back to "pi" when
+# you name none — so name the agent you actually have. Only a default:
+# runner.py stores argv
+# per child, so one host — one Slurm allocation — runs children of different
+# agents side by side.
+# agent = "pi"
+
+# Where new sessions start.
+default_cwd = "~/"
+
+# A binary that lives somewhere else on this particular host. Overrides the
+# global [agents.<name>] block key by key, so naming one key does not restate
+# the whole definition.
+#
+# [hosts.here.agents.pi]
+# command = ["/opt/pi/bin/pi", "--mode", "rpc"]
+
+
+# ── A cluster host ────────────────────────────────────────────────────────────
+# docs/clusters.md covers all of this. THE SSH CONFIG IS THE HOST REGISTRY: do
+# not re-encode hostnames, ports, ProxyJump chains or identity files here.
+# ssh_alias points at ~/.ssh/config and OpenSSH resolves the rest.
+#
+# [hosts.mycluster]
+# runner    = "slurm"
+# ssh_alias = "mycluster"
+# partition = "normal"     # a partition your account may use — ask your site
+# cpus      = 1
+# mem       = "2G"
+# walltime  = "24:00:00"
+#
+# "proxyjump" (default) — the hub reaches the node with `ssh -J <login> <node>`.
+#                         Works wherever pam_slurm_adopt permits the hop.
+# "reverse"             — the ALLOCATION opens `ssh -R` back to the login node
+#                         and the hub forwards to that port. Nothing connects
+#                         into the node. Needs a cluster-side key, which
+#                         scripts/deploy-cluster.sh --reverse creates and
+#                         authorises with `restrict,port-forwarding`.
+# transport = "proxyjump"
+#
+# Optional, reverse only:
+#   relay_host     what the COMPUTE NODE should dial back to. Defaults to the
+#                  login node's own `hostname -f`; set it where that does not
+#                  resolve from the nodes.
+#   relay_identity the cluster-side key for that hop.
+#                  Default: ~/.ssh/id_mobile_agent_relay
+#
+# Optional: extra sbatch arguments, and an account line for the job script.
+# sbatch_extra = ["--account=myproject", "--qos=short"]
+# account      = "..."
+#
+# [hosts.mycluster.agents.pi]
+# command = ["~/.agent-remote/bin/pi", "--mode", "rpc"]
+
+
+# ── Letting a session start and drive other sessions ──────────────────────────
+# docs/agent-control-plane.md. Off by default: it opens a second front door onto
+# the session registry, and the forward that carries it to a compute node lands
+# on a loopback port that other jobs on a shared node can see.
+#
+# On a cluster, run scripts/deploy-cluster.sh BEFORE turning this on. The far
+# side needs both the session-tools extension (without it the agent gets the
+# environment but no tools to use it with) and, on a transport = "reverse" host,
+# a runner.py new enough to accept --relay-control-port — an older one fails
+# argparse and takes the whole allocation down with it.
+
+[agent_control]
+enabled = false
+
+# Loopback port on the hub. Never bound to anything else; the far side reaches
+# it through `ssh -R`, the same way it reaches the LLM proxy.
+port = 8788
+
+# Hosts a delegated session may be started on. Omit or leave empty for "any
+# configured host". Naming a host that does not exist is a config error.
+# hosts = ["mycluster", "mycluster-big"]
+
+# A session at max_depth may not start another. 0 would mean "no delegation".
+max_depth = 2
+
+# Live children one session may have at once, and live agent-started sessions
+# across the whole hub. Together with max_depth, this is what stops a confused
+# agent from fork-bombing the queue.
+max_children = 4
+max_live = 8
+
+# Reasoning effort a delegated child starts on when the parent names none.
+#
+# Without this, "no effort given" means "whatever the model defaults to" — and a
+# model whose own default is its top rung then costs the most it can, chosen by
+# nobody. Unset falls back to the effort on the host's configured model, then to
+# medium; an explicit `effort` on session_start always wins, and one above this
+# has to say why. A level is only ever applied to an agent that advertises
+# reasoning levels, so declaring this cannot break an agent that has none.
+# delegation_effort = "medium"
+
+# Caps on one `session_read`. Entries alone are not enough — a single tool
+# result can be a megabyte, and the point of the projection is to not detonate
+# the calling agent's context window.
+read_limit = 200
+read_bytes = 32768
+
+
+# ── Being told when something happens ─────────────────────────────────────────
+# docs/notifications.md. Two things, kept apart: a WATCH is a persistent question
+# the hub asks on your behalf ("is job 8213 done yet?"), and a NOTIFICATION is
+# one delivery of one answer to one sink. New things to watch never touch
+# delivery; new places to deliver never touch watching.
+#
+# Off by default. Everything under [notify] is policy, and the policy is as much
+# the design as the plumbing: notification systems die of fatigue, and you only
+# have to mute one once for the feature to be over.
+
+[notify]
+enabled = false
+
+# Web Push to devices that have subscribed through Settings → Notifications.
+# On by default: being ready costs one key pair, generated once into
+# ~/.agent-remote/push/ and never rotated — rotating it silently unsubscribes
+# every paired device. Nothing is sent until a device actually subscribes.
+#
+# On iOS a device can only subscribe once the app is on the home screen; a
+# Safari tab has no push at all, and says nothing about why. The Settings screen
+# reports which of those you are looking at.
+web_push = true
+
+# How a push service reaches whoever runs this hub. RFC 8292 accepts exactly a
+# "mailto:" or "https://" URI, and Apple rejects anything else — at delivery
+# time, on the one notification you were waiting for. Defaults to
+# server.public_url when that is https, so most hubs need not set it.
+# vapid_subject = "mailto:you@example.org"
+
+# Where a notification for YOU goes when no device is subscribed — and the
+# fallback when a push reaches nobody, which is what an expired subscription
+# looks like before the hub has noticed. Reaches ntfy, a Telegram bot, or a
+# laptop. With neither this nor a subscribed device, only session sinks work:
+# the hub can still wake an agent, it just cannot reach you.
+# webhook_url = "https://ntfy.sh/your-private-topic-here"
+
+# "json" posts the whole notification as an object: {event, title, body,
+# sessionId, watchId, ts}. "text" posts the body alone with the title in a
+# `Title` header, which is exactly ntfy's shape.
+webhook_format = "json"
+
+# Anything the far end authenticates with.
+# [notify.webhook_headers]
+# authorization = "Bearer ..."
+
+# Quiet after a turn ends before it counts as "waiting for you". An agent pauses
+# between tool calls, and one buzz per tool call is the fastest route to being
+# muted.
+debounce_seconds = 30
+
+# Local hours during which nothing reaches your device, as [from, to), wrapping
+# past midnight. Agents are never quiet-houred — the whole point of waking one
+# is that you are asleep.
+# quiet_hours = [23, 8]
+
+# Wake-ups one session may be given per hour. A watch that wakes an agent that
+# creates a watch is a loop with a token bill attached.
+max_wakeups_per_hour = 6
+
+
+[watches]
+# Needs [notify] enabled — a watch that fires has nowhere to deliver otherwise,
+# and the hub refuses to start rather than poll a login node for nothing.
+#
+# For an agent to create its own watches, [agent_control] must be on too: the
+# hub tells the cluster-side extension whether to register the watch tools, so
+# that a hub without watches hands the agent no tool that can only be refused.
+# The `codex_thread` kind additionally needs a codex-threads.py new enough to
+# accept --status; scripts/deploy-cluster.sh ships it, and an older one shows up
+# as a watch that reports it cannot check rather than as silence.
+enabled = false
+
+# Floor on any watch's poll interval, and the default. A `command` watch is a
+# shell on someone's login node: these numbers, plus jitter and backoff, are
+# what stop a badly specified one from becoming a hammering loop.
+min_interval_seconds = 60
+default_interval_seconds = 120
+
+# A watch older than this expires — and says so, rather than quietly ceasing to
+# exist, which looks exactly like a watch still patiently waiting.
+max_hours = 48
+
+# Live watches hub-wide, and per creating session.
+max_live = 32
+max_per_session = 8
+
+# Bytes of a `command` watch's output to keep and report.
+output_bytes = 2048
+
+# Consecutive poll failures before the watch reports that it cannot check. A
+# watch that has been failing for an hour looks identical to one with nothing to
+# report, which is the failure mode this whole subsystem is least able to afford.
+failures_before_alarm = 5
+
+
+# ── Durability ────────────────────────────────────────────────────────────────
+
+[supervision]
+# Submit a replacement allocation this many minutes before walltime expiry and
+# hand sessions over warm, so nobody waits in the queue at the seam.
+# Only for a host that is actually in use — see idle_grace_minutes.
+renew_before_minutes = 15
+
+# How long after the last message a host still counts as in use.
+#
+# This is what decides whether an allocation is worth keeping: at the walltime
+# boundary, and after the link goes down, the hub renews or rebuilds only if an
+# agent is mid-turn or someone has said something inside this window. Otherwise
+# the allocation is allowed to lapse and the next message queues for a new one.
+# A session left open in a browser is not, by itself, a reason to hold a node.
+idle_grace_minutes = 30
+
+# No session activity for this long → the runner exits and the allocation is
+# released. The next tap re-submits and eats the queue wait. Longer than
+# idle_grace_minutes: this one gives a node back mid-walltime, that one declines
+# to take a fresh one.
+idle_timeout_minutes = 120
+
+# How often the hub pings the runner.
+heartbeat_seconds = 20
