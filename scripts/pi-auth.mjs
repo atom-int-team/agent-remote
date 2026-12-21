@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync } from 'node:fs';
 
+import { AccountStore } from './pi-account-store.mjs';
+import { homedir } from 'node:os';
 process.umask(0o077);
 const root = process.argv[2];
 const requirePi = createRequire(join(root, 'package.json'));
@@ -33,6 +35,8 @@ for (const path of [authDir, join(authDir, 'auth.json')]) {
     process.exit(1);
   }
 }
+const accounts = new AccountStore(process.argv[3] || join(homedir(), '.agent-remote'), authDir, AuthStorage);
+await accounts.migrate();
 const storage = AuthStorage.create(join(authDir, 'auth.json'));
 const models = createModels({ credentials: storage });
 for (const provider of builtinProviders()) models.setProvider(provider);
@@ -53,8 +57,12 @@ let operation;
 let pending;
 
 async function status() {
+  await accounts.migrate();
   const saved = new Map((await storage.list()).map(item => [item.providerId, item.type]));
-  emit({ type: 'providers', ready: await ready(), providers: models.getProviders().map(provider => ({
+  const savedAccounts = await accounts.snapshot();
+  await ready();
+  const externalProviders = [...new Set(runtime?.getAvailableSnapshot().map(m => m.provider) ?? [])].filter(p => !saved.has(p));
+  emit({ type: 'providers', accounts: savedAccounts, externalProviders, defaults: { ...Object.fromEntries(externalProviders.map(p => [p, `external:${p}`])), ...accounts.data.defaults }, legacy: accounts.data.legacy, ready: savedAccounts.some(a => a.status !== 'needs_signin') || await ready(), providers: models.getProviders().map(provider => ({
     id: provider.id, name: provider.name, credential: saved.get(provider.id),
     methods: [
       ...(provider.auth.oauth?.login ? [{ id: 'oauth', label: provider.auth.oauth.loginLabel || 'Sign in' }] : []),
@@ -101,15 +109,26 @@ async function authenticate(message) {
   operation = current;
   const timeout = setTimeout(() => current.controller.abort(), 10 * 60_000);
   try {
-    if (message.action === 'logout') await models.logout(message.provider, { signal: current.controller.signal });
-    else await models.login(message.provider, message.method, {
-      signal: current.controller.signal, prompt,
-      notify: event => emit({ type: 'notice', id: current.id, event }),
-    });
-    await status();
-    emit({ type: 'done', id: current.id, message: message.action === 'logout'
-      ? 'Saved credential removed. Running sessions may retain credentials until closed.'
-      : 'Credential saved for your account. Start a new Pi chat to use it.' });
+    if (['rename', 'default', 'remove'].includes(message.action)) {
+      const account = message.accountId?.startsWith('external:') && message.action === 'default' ? { id: message.accountId, provider: message.provider } : accounts.account(message.accountId);
+      if (message.action === 'rename') { account.label = message.label.trim().slice(0, 80); accounts.save(); }
+      if (message.action === 'default') { accounts.data.defaults[account.provider] = account.id; accounts.save(); }
+      if (message.action === 'remove') await accounts.remove(account.id);
+      await status();
+      emit({ type: 'done', id: current.id, message: 'Account updated.' });
+    } else {
+      const staging = AuthStorage.inMemory();
+      const login = createModels({ credentials: staging });
+      for (const provider of builtinProviders()) login.setProvider(provider);
+      await login.login(message.provider, message.method, {
+        signal: current.controller.signal, prompt,
+        notify: event => emit({ type: 'notice', id: current.id, event }),
+      });
+      current.controller.signal.throwIfAborted();
+      const accountId = await accounts.commit(staging, message.provider, message.method, message.label, message.accountId);
+      await status();
+      emit({ type: 'done', id: current.id, accountId, message: 'Account saved. You can now select it without signing in again.' });
+    }
   } catch {
     emit({ type: 'done', id: current.id, failed: !current.controller.signal.aborted,
       message: current.controller.signal.aborted ? 'Sign-in cancelled or timed out.'
@@ -127,7 +146,7 @@ input.on('line', line => {
     if (line.length > 32_768) return;
     const message = JSON.parse(line);
     if (message.action === 'status') void status().catch(() => emit({ type: 'fatal', message: 'Cannot read Pi credentials. Check auth.json permissions and JSON format.' }));
-    else if ((message.action === 'login' || message.action === 'logout') && !operation) void authenticate(message);
+    else if (['add', 'reconnect', 'rename', 'default', 'remove'].includes(message.action) && !operation) void authenticate(message);
     else if (message.id === operation?.id && message.action === 'cancel') operation.controller.abort();
     else if (message.id === operation?.id && message.action === 'input' && message.promptId === pending?.id
       && typeof message.value === 'string' && (!pending.options || pending.options.includes(message.value))) {

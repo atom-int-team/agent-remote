@@ -145,10 +145,14 @@ console.log("\nA RECONNECT SERVED FROM DISK");
   event({ type: "user_message", text: "write the runner" });
   event({ type: "agent_start" });
   stream(event, 10);
-  const replay = collapseReplay(await log.replay(1));
+  const through = log.seq;
+  const pending = log.replay(1);
+  event({ type: "message_update", message: call(12) });
+  const replay = collapseReplay(await pending);
   const newest = replay.at(-1);
   check("mid-stream, it still ends with the message so far", newest?.event?.type === "message_update" && wholeScript(newest));
   check("once", replay.filter((entry) => entry.seq === newest?.seq).length === 1);
+  check("a later snapshot stays outside the replay already in flight", newest?.seq === through && (await log.replay(through))[0]?.seq === through + 1);
 }
 
 console.log(`\nRESULT: ${failures ? `FAIL (${failures})` : "PASS"}`);

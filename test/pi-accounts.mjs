@@ -28,7 +28,12 @@ const until = async (check, label) => {
   for (let i = 0; i < 200; i++) { if (await check()) return; await delay(50); }
   throw new Error(`Timed out: ${label}`);
 };
-const credentialPath = home => join(home, '.pi/agent/auth.json');
+const credentialPath = home => {
+  const indexPath = join(home, 'state/pi-accounts/index.json');
+  const index = existsSync(indexPath) ? JSON.parse(readFileSync(indexPath, 'utf8')) : undefined;
+  const account = index?.accounts.find(a => a.provider === 'anthropic');
+  return account && !account.legacy ? join(home, 'state/pi-accounts', account.id + '.json') : join(home, '.pi/agent/auth.json');
+};
 const credential = home => JSON.parse(readFileSync(credentialPath(home), 'utf8'));
 const homeA = join(root, 'anna'), homeB = join(root, 'boris');
 mkdirSync(homeA, { mode: 0o700 }); mkdirSync(homeB, { mode: 0o700 });
@@ -39,13 +44,13 @@ const manifest = join(root, 'installation.json');
 writeFileSync(manifest, JSON.stringify(installation), { mode: 0o644 });
 const start = async home => {
   process.env.HOME = home; process.env.PI_CODING_AGENT_DIR = join(home, '.pi/agent');
-  const manager = new PiAccounts(installation, true, root, [{ host: 'shared-pi', agent: 'pi' }]); managers.push(manager); manager.refresh();
+  const manager = new PiAccounts(installation, true, join(home, 'state'), [{ host: 'shared-pi', agent: 'pi' }]); managers.push(manager); manager.refresh();
   await until(() => manager.snapshot().providers.length > 0 || manager.snapshot().error, 'provider metadata');
   assert.equal(manager.snapshot().error, undefined);
   return manager;
 };
 const beginKey = async manager => {
-  manager.act({ action: 'login', provider: 'anthropic', method: 'api_key' });
+  manager.act({ action: 'add', provider: 'anthropic', method: 'api_key' });
   await until(() => manager.snapshot().operation?.prompt, 'API-key prompt');
   return manager.snapshot().operation;
 };
@@ -110,7 +115,7 @@ try {
   op = await beginKey(b); b.act({ action: 'cancel', id: op.id });
   await until(() => b.snapshot().operation?.running === false, 'cancel');
   assert.equal(credential(homeB).anthropic, undefined);
-  a.act({ action: 'logout', provider: 'anthropic' });
+  a.act({ action: 'remove', accountId: a.snapshot().accounts.find(a => a.provider === 'anthropic').id });
   await until(() => a.snapshot().operation?.running === false, 'logout');
   assert.equal(a.snapshot().ready, false);
   assert.equal(credential(homeA).anthropic, undefined);
@@ -120,7 +125,7 @@ try {
   // for the final redirect address, so the paste path can be exercised without
   // visiting a provider. A provider that does offer a device code is given it
   // without a method prompt, and that path needs the provider to answer.
-  a.act({ action: 'login', provider: 'anthropic', method: 'oauth' });
+  a.act({ action: 'add', provider: 'anthropic', method: 'oauth' });
   await until(() => a.snapshot().operation?.prompt?.type === 'manual_code', 'manual callback');
   op = a.snapshot().operation;
   assert.ok(op.notices.some(n => n.type === 'auth_url'));
@@ -137,7 +142,7 @@ try {
   const base = `http://127.0.0.1:${server.address().port}`;
   const unauth = new WebSocket(base.replace('http:', 'ws:') + '/ws');
   await once(unauth, 'open'); const closed = once(unauth, 'close');
-  unauth.send(JSON.stringify({ type: 'pi_account_action', action: { action: 'login', provider: 'anthropic', method: 'api_key' } }));
+  unauth.send(JSON.stringify({ type: 'pi_account_action', action: { action: 'add', provider: 'anthropic', method: 'api_key' } }));
   assert.equal((await closed)[0], 4401);
 
   browser = await chromium.launch();
@@ -163,23 +168,36 @@ try {
   // Signed out, New chat says so instead of starting a chat that cannot answer.
   await until(async () => await page.locator('#new-chat-signin').isVisible(), 'New chat sign-in notice');
   assert.equal(await page.locator('#start-chat').isDisabled(), true);
+  await page.getByRole('button', { name: 'Add account', exact: true }).click();
   const row = page.locator('.pi-provider').filter({ has: page.locator('strong', { hasText: /^Anthropic$/ }) });
   await row.getByRole('button', { name: 'Use API key' }).click();
   await page.locator('[data-reply]').fill('fixture-web-only-key');
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
-  await until(() => a.snapshot().providers.some(p => p.id === 'anthropic' && p.credential === 'api_key'), 'UI login');
+  await until(() => a.snapshot().accounts.some(p => p.provider === 'anthropic' && p.method === 'api_key'), 'UI login');
   await until(async () => await page.locator('#new-chat-signin').isHidden() && await page.locator('#start-chat').isEnabled(), 'New chat unblocked by signing in');
   assert.equal(credential(homeA).anthropic.key, 'fixture-web-only-key');
   assert.equal(await page.locator('body').innerText().then(text => text.includes('fixture-web-only-key')), false);
   assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('fixture-web-only-key')), false);
-  page.once('dialog', dialog => dialog.accept());
-  await row.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.getByRole('button', { name: 'Name this account', exact: true }).click();
+  await page.getByLabel('Account name', { exact: true }).fill('Research — a long account name for mobile layout');
+  await page.getByRole('button', { name: 'Save name', exact: true }).click();
+  await until(async () => await page.locator('.pi-saved-account strong').innerText() === 'Research — a long account name for mobile layout', 'account renamed');
+  await page.screenshot({path:'/tmp/pi-saved-accounts-desktop.png'});
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),false);
+  await page.screenshot({path:'/tmp/pi-saved-accounts-mobile.png'});
+  await page.setViewportSize({width:1280,height:900});
+
+  await page.locator('.pi-account-menu summary').first().click();
+  await page.getByRole('button', { name: 'Remove', exact: true }).click();
+  await page.getByRole('button', { name: 'Remove account', exact: true }).click();
   await until(() => !credential(homeA).anthropic, 'UI logout');
   // The notice's own button is the way back into the dialog.
   await until(async () => await page.locator('#new-chat-signin').isVisible(), 'notice returns after signing out');
   await page.locator('[data-close]').click();
   await page.locator('#new-chat-signin-open').click();
   await until(async () => await page.locator('.pi-accounts-dialog').isVisible(), 'Sign in opens Pi accounts');
+  await page.getByRole('button', { name: 'Add account', exact: true }).click();
   await row.getByRole('button', { name: 'Use API key' }).click();
   await page.locator('[data-reply]').fill('fixture-unsent-disconnected-key');
   await context.setOffline(true);
@@ -193,6 +211,7 @@ try {
   await until(() => a.snapshot().operation?.running === false, 'UI cancellation');
   await page.screenshot({ path: '/tmp/agent-remote-pi-accounts-desktop.png' });
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: 'Add account', exact: true }).click();
   const bounds = await row.getByRole('button', { name: 'Use API key' }).boundingBox();
   assert.ok(bounds.height <= 30, `buttons stay compact: ${bounds.height}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

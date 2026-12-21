@@ -12,6 +12,7 @@
 
 import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import type { AgentName, CodexHistoryBinding, HistoricalStepsMessage, HistoryMessage, LoggedMessage, LoggedMessageInput, SessionState, SessionSummary } from "./protocol.js";
@@ -36,9 +37,18 @@ import type { AgentName, CodexHistoryBinding, HistoricalStepsMessage, HistoryMes
  * no message to show. See `SessionLog.persistInOrder`.
  */
 export function collapseReplay(entries: LoggedMessage[]): LoggedMessage[] {
-	const superseded = (index: number): boolean =>
-		isMessageUpdate(entries[index]) && (isMessageUpdate(entries[index + 1]) || isSnapshotStub(entries[index]));
-	return entries.filter((_entry, index) => !superseded(index));
+ const latest = new Map<string, number>();
+ const key = (entry: LoggedMessage | undefined): string | undefined => {
+  if (entry?.type !== "event") return undefined;
+  const value = (entry.event as {nativeKey?: unknown})?.nativeKey;
+  return typeof value === "string" ? value : undefined;
+ };
+ entries.forEach((entry,index) => { const value=key(entry); if(value) latest.set(value,index); });
+ return entries.filter((entry,index) => {
+  const value=key(entry);
+  if (value) return latest.get(value) === index && !isSnapshotStub(entry);
+  return !(isMessageUpdate(entry) && ((!key(entries[index+1]) && isMessageUpdate(entries[index+1])) || isSnapshotStub(entry)));
+ });
 }
 
 export interface HistoryWindow {
@@ -119,6 +129,11 @@ function withoutDelta(event: object): Record<string, unknown> {
 	const copy: Record<string, unknown> = { ...event };
 	delete copy.assistantMessageEvent;
 	return copy;
+}
+
+function messageFingerprint(message: unknown): string | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	return createHash("sha256").update(JSON.stringify(message)).digest("hex");
 }
 
 /**
@@ -210,7 +225,7 @@ function deferredTurn(entries: LoggedMessage[]): HistoryMessage[] {
 		// model's own words from the page rather than merely folding them.
 		if (names.length || tally.thinking) out.push({
 			type: "history_steps", sessionId: first.sessionId, seq: first.seq,
-			ts: first.ts, from: first.seq, through: last.seq, count: names.length,
+			ts: first.ts, endedAt: last.ts, from: first.seq, through: last.seq, count: names.length,
 			commandCount: names.filter((name) => /^(bash|shell|exec|exec_command|shell_command)$/.test(name.split(".").pop() ?? name)).length,
 			...(tally.thinking ? { thoughts: tally.thinking } : {}),
 		});
@@ -404,6 +419,15 @@ function isMessageUpdate(entry: LoggedMessage | undefined): boolean {
 	return entry?.type === "event" && (entry.event as { type?: string } | undefined)?.type === "message_update";
 }
 
+/** Native events that settle an item; anything else for that key is its progress. */
+const NATIVE_FINAL_EVENTS = new Set(["user_message", "message_end", "tool_execution_end"]);
+interface NativeSeen {
+	finals: Set<string>;
+	/** Revisions logged while the item was still in progress; dropped once it ends. */
+	progress: Set<string>;
+	ended: boolean;
+}
+
 /** A streamed snapshot the log kept without its message: see `SessionLog.persistInOrder`. */
 function isSnapshotStub(entry: LoggedMessage | undefined): boolean {
 	return isMessageUpdate(entry) && (entry as { event?: { message?: unknown } }).event?.message === undefined;
@@ -457,6 +481,9 @@ function lightEntry(line: Buffer): LoggedMessage | undefined {
 
 /** Kept in memory for instant replay. Older entries stay on disk only. */
 const MEMORY_ENTRIES = 5000;
+/** Per session, measured in encoded payload bytes. Streaming snapshots grow
+ * throughout an answer, so a count limit alone can retain hundreds of MiB. */
+const MEMORY_BYTES = 2 * 1024 * 1024;
 /** Roll the file past this size so a runaway session cannot fill the disk. */
 const MAX_LOG_BYTES = 256 * 1024 * 1024;
 /**
@@ -525,62 +552,83 @@ function readLogSlice(segments: LogSegment[], start: number, length: number): Bu
 	return buf.subarray(0, filled);
 }
 
+/** Internal replies are not conversation activity, including those from old runners. */
+function isActivityEvent(entry: { type?: unknown; event?: unknown }): boolean {
+	if (entry.type !== "event") return false;
+	const event = entry.event as { type?: unknown; id?: unknown } | undefined;
+	return !(event?.type === "response" && typeof event.id === "string" &&
+		(event.id === "__agent_remote_ready__" || event.id.startsWith("agent-remote:")));
+}
+
 /**
- * The two cursors already written to a log file, plus the newest real event
- * time used by the Recents list. Status rows are deliberately excluded from
- * that clock: reconnecting after a deploy is state churn, not new work.
- *
- * Reads the tail rather than the whole file — these grow to hundreds of MB and
- * this runs for every open session at startup. Falls back to a full scan if the
- * tail happens to contain no complete line.
+ * Recover activity hidden behind a tail of bookkeeping, possibly in a rotation.
+ * Read backwards in blocks so normal startup never scans an entire transcript.
+ * Keep partial lines as bytes until complete, including UTF-8 and large messages.
  */
-function cursorsOnDisk(path: string): { seq: number; rseq: number; sawRseq: boolean; lastEventAt?: number } {
-	const TAIL_BYTES = 1024 * 1024;
-	let text: string;
-	try {
-		const size = statSync(path).size;
-		if (size === 0) return { seq: 0, rseq: 0, sawRseq: true };
-		const start = Math.max(0, size - TAIL_BYTES);
-		const fd = openSync(path, "r");
+function* entriesBackwardsOnDisk(path: string, mustContain?: string, tailComplete?: () => boolean): Generator<LoggedMessage> {
+	let bytesRead = 0;
+	for (const segment of logSegments(path).reverse()) {
+		const fd = openSync(segment.path, "r");
 		try {
-			const buf = Buffer.alloc(Math.min(TAIL_BYTES, size));
-			readSync(fd, buf, 0, buf.length, start);
-			text = buf.toString("utf8");
+			let end = segment.size;
+			// A normal restore needs only the last few records. A multi-block
+			// line keeps slices until its start, then joins them once.
+			let pieces: Buffer[] = [];
+			while (end > 0) {
+				// Cursor restoration samples the last MiB for legacy out-of-order
+				// lines. Once that sample suffices, an older partial line (which
+				// could itself be hundreds of MiB) never needs to be assembled.
+				if (bytesRead >= 1024 * 1024 && tailComplete?.()) return;
+				const blockSize = !tailComplete && end === segment.size ? 64 * 1024 : 1024 * 1024;
+				const start = Math.max(0, end - blockSize);
+				const block = Buffer.alloc(end - start);
+				readSync(fd, block, 0, block.length, start);
+				bytesRead += block.length;
+				let right = block.length;
+				while (right > 0) {
+					const newline = block.lastIndexOf(0x0a, right - 1);
+					const piece = block.subarray(newline + 1, right);
+					if (piece.length) pieces.push(piece);
+					if ((newline >= 0 || start === 0) && pieces.length) {
+						const line = pieces.length === 1 ? pieces[0]! : Buffer.concat(pieces.reverse());
+						pieces = [];
+						if (!mustContain || line.includes(mustContain)) {
+							try {
+								const entry = JSON.parse(line.toString("utf8")) as LoggedMessage;
+								if (entry && typeof entry === "object") yield entry;
+							} catch { /* Skip torn records. */ }
+						}
+					}
+					right = newline;
+				}
+				end = start;
+			}
 		} finally {
 			closeSync(fd);
 		}
-		// The first line of a tail read is probably truncated.
-		if (start > 0) text = text.slice(text.indexOf("\n") + 1);
-	} catch {
-		return { seq: 0, rseq: 0, sawRseq: true };
 	}
+}
 
+/** Restore from the newest complete rows across both retained segments. */
+function cursorsOnDisk(path: string): { seq: number; rseq?: number; lastEventAt?: number } {
 	let seq = 0;
-	let rseq = 0;
-	let sawRseq = false;
+	let rseq: number | undefined;
 	let lastEventAt: number | undefined;
-	for (const line of text.split("\n")) {
-		if (!line) continue;
-		try {
-			const entry = JSON.parse(line) as { type?: unknown; seq?: number; rseq?: number; ts?: number };
-			if (typeof entry.seq === "number" && entry.seq > seq) seq = entry.seq;
-			if (typeof entry.rseq === "number") {
-				sawRseq = true;
-				if (entry.rseq > rseq) rseq = entry.rseq;
-			}
-			if (entry.type === "event" && typeof entry.ts === "number" && Number.isFinite(entry.ts) && entry.ts > 0) {
-				lastEventAt = Math.max(lastEventAt ?? 0, entry.ts);
-			}
-		} catch {
-			// Torn final line from an unclean shutdown.
+	let beforeChildStart = false;
+	const complete = () => seq > 0 && lastEventAt !== undefined && (rseq !== undefined || beforeChildStart);
+	for (const entry of entriesBackwardsOnDisk(path, undefined, complete)) {
+		if (typeof entry.seq === "number") seq = Math.max(seq, entry.seq);
+		// Older hubs recorded each line's number, so out-of-order backlog
+		// within the tail can carry a smaller cursor than an earlier line.
+		// Never take that maximum across two different runner children.
+		if (!beforeChildStart && typeof entry.rseq === "number") rseq = Math.max(rseq ?? 0, entry.rseq);
+		if (entry.type === "status" && entry.state === "running" && entry.detail === "agent started") beforeChildStart = true;
+		if (isActivityEvent(entry) && typeof entry.ts === "number" && Number.isFinite(entry.ts) && entry.ts > 0) {
+			lastEventAt = Math.max(lastEventAt ?? 0, entry.ts);
 		}
+		if (beforeChildStart && complete()) break;
 	}
-	// A log written before `rseq` existed carries no runner cursor at all, and
-	// that is not the same as "the cursor is zero" — see `runnerSeqKnown`. Only
-	// a log with nothing in it at all is honestly at zero: `seq` counts every
-	// entry kind, so anything on disk means this session has a past we cannot
-	// measure from here.
-	return { seq, rseq, sawRseq: sawRseq || seq === 0, lastEventAt };
+	return { seq, rseq, lastEventAt };
 }
 
 /**
@@ -704,15 +752,24 @@ function firstConversationSeqOnDisk(path: string): number | undefined {
 }
 
 export interface SessionLogMeta {
+ publicHost?: string;
+ native?: import("./protocol.js").NativeCodexState;
+ piAccounts?: Record<string, string>;
+ piAccountSwitch?: import("./protocol.js").PiAccountSwitch;
+ piAccountError?: string;
 	workflowVersion?: string;
 	task?: import("./protocol.js").TaskInfo;
 	pendingPrompt?: string;
 	pendingOrigin?: "user" | "wake";
+	/** Retry state belongs to the queued wake and survives hub restarts. */
+	wakeRetry?: { failures: number; at: number; alarmed?: boolean };
 	sessionId: string;
 	host: string;
 	targetCluster?: string;
 	cwd: string;
 	title?: string;
+	/** Missing on legacy titles, which are protected just like explicit names. */
+	titleSource?: "fallback" | "generated" | "user" | "parent";
 	createdAt: number;
 	/** The session that started this one, when an agent did. */
 	parentId?: string;
@@ -742,12 +799,18 @@ export interface SessionLogMeta {
 
 export class SessionLog {
 	readonly meta: SessionLogMeta;
-	private entries: LoggedMessage[] = [];
+	private entries = new Map<number, { entry: LoggedMessage; bytes: number }>();
+	private cachedBytes = 0;
 	private seqCounter = 0;
 	/** Lowest seq still held in memory; below this, replay must read the file. */
 	private memoryFloor = 1;
 	private readonly path: string;
 	private bytesWritten = 0;
+	/** Insert a record boundary on the first write after an unterminated log. */
+	private needsNewline = false;
+	/** Bounded fingerprints of full message_end payloads successfully written
+	 * in this log segment. Never infer duplicates across restart or rotation. */
+	private persistedMessages = new Set<string>();
 	/** undefined = not scanned yet, null = scanned/new and no conversation. */
 	private firstConversationSeq: number | null | undefined;
 	/**
@@ -817,20 +880,31 @@ export class SessionLog {
 		this.lastEvent = createdAt;
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		this.path = join(dir, `${meta.sessionId}.jsonl`);
-		if (existsSync(this.path)) {
-			this.bytesWritten = statSync(this.path).size;
+		if (!existsSync(this.path)) writeFileSync(this.path, "", { mode: 0o600 });
+		this.bytesWritten = statSync(this.path).size;
+		if (this.bytesWritten || existsSync(`${this.path}.1`)) {
 			// Resume the counter from what is already on disk. Starting from zero
 			// here silently corrupts the resume contract: the hub reuses sequence
 			// numbers the client has already seen, so a reconnect either replays
 			// entries as if they were new (duplicates on screen) or discards fresh
 			// ones as already-seen (gaps). Both look like UI bugs and are not.
-			const segments = logSegments(this.path);
-			const cursors = cursorsOnDisk(segments.findLast(segment => segment.size > 0)?.path ?? this.path);
+			const tail = logSegments(this.path).findLast(segment => segment.size > 0);
+			if (tail) {
+				const fd = openSync(tail.path, "r");
+				try {
+					const byte = Buffer.alloc(1);
+					readSync(fd, byte, 0, 1, tail.size - 1);
+					this.needsNewline = byte[0] !== 0x0a;
+				} finally {
+					closeSync(fd);
+				}
+			}
+			const cursors = cursorsOnDisk(this.path);
 			this.seqCounter = cursors.seq;
 			// A deploy constructs a new SessionLog for every persisted transcript.
 			// Recover the event clock from that transcript instead of making every
 			// restored row look active at process startup.
-			if (cursors.lastEventAt !== undefined) this.lastEvent = cursors.lastEventAt;
+			this.lastEvent = cursors.lastEventAt ?? createdAt;
 			// The SAME reasoning, one layer down. The runner replays by its own
 			// sequence number, and a hub that restarts having forgotten where it
 			// was asks for everything from zero — so the runner dutifully replays
@@ -838,19 +912,52 @@ export class SessionLog {
 			// arrives again as if it were new. That is not a rendering bug in the
 			// client: the duplicates are really in the log, with fresh hub seqs,
 			// and no cursor on the client side can tell them from new answers.
-			this.runnerSeq = cursors.rseq;
-			this.runnerSeqKnown = cursors.sawRseq;
+			this.runnerSeq = cursors.rseq ?? 0;
+			this.runnerSeqKnown = cursors.rseq !== undefined || cursors.seq === 0;
 			// Memory holds nothing from before this process, so anything older
 			// than the next entry must be served from the file.
 			this.memoryFloor = this.seqCounter + 1;
 		} else {
-			writeFileSync(this.path, "", { mode: 0o600 });
 			this.firstConversationSeq = null;
 		}
 	}
 
 	get seq(): number {
 		return this.seqCounter;
+	}
+
+	private unfinishedTurnCheck?: { seq: number; value: boolean };
+
+	/** A cold hub must not mistake a silent, unfinished turn for an idle chat. */
+	hasUnfinishedTurn(): boolean {
+		if (this.unfinishedTurnCheck?.seq === this.seq) return this.unfinishedTurnCheck.value;
+		const value = this.unfinishedTurnOnDisk();
+		this.unfinishedTurnCheck = { seq: this.seq, value };
+		return value;
+	}
+
+	private unfinishedTurnOnDisk(): boolean {
+		let compactionFinished = false;
+		for (const entry of entriesBackwardsOnDisk(this.path)) {
+			if (entry.type !== "event") continue;
+			const event = entry.event as { type?: string; command?: string; success?: boolean; data?: { isStreaming?: boolean; isCompacting?: boolean } } | undefined;
+			if (!event) continue;
+			if (event.type === "compaction_end") { compactionFinished = true; continue; }
+			if (event.type === "compaction_start") {
+				if (!compactionFinished) return true;
+				continue;
+			}
+			if (event.type === "agent_end" || event.type === "agent_settled") return false;
+			if (event.type === "response" && event.command === "get_state" && event.success !== false) {
+				if (event.data?.isStreaming === true || event.data?.isCompacting === true) return true;
+				if (event.data?.isStreaming === false && event.data?.isCompacting === false) return false;
+			}
+			if (event.type && (
+				["user_message", "wake_message", "agent_start", "turn_start"].includes(event.type) ||
+				event.type.startsWith("message_") || event.type.startsWith("tool_execution_")
+			)) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -878,28 +985,94 @@ export class SessionLog {
 	 * written for diagnosis — latency lives between consecutive `ts` values, and
 	 * without it a slow session leaves no evidence behind at all.
 	 */
-	append(message: LoggedMessageInput): LoggedMessage {
+ private nativeRevisions?: Map<string, NativeSeen>;
+ /**
+  * Deduplicate native replay against the durable log, including hub restart.
+  *
+  * Any revision already logged for a key is a replay, never only the newest:
+  * a runner replaying from behind must not take the transcript back to an
+  * older snapshot. Checking does not record; `append` does, so an event that
+  * never reached the log is never taken for one that did.
+  */
+ isDuplicateNative(event: unknown): boolean {
+  const value=event as {type?:unknown;nativeKey?:unknown;nativeRevision?:unknown};
+  if(typeof value?.nativeKey!=="string" || typeof value.nativeRevision!=="string") return false;
+  const seen=this.loadNativeRevisions().get(value.nativeKey);
+  if(!seen) return false;
+  // Progress for an item that has already ended can only come from before its end.
+  return seen.finals.has(value.nativeRevision) || seen.progress.has(value.nativeRevision) || (seen.ended && !NATIVE_FINAL_EVENTS.has(String(value.type)));
+ }
+ private rememberNative(type: unknown, key: string, revision: string): void {
+  const revisions=this.nativeRevisions!;
+  const seen=revisions.get(key) ?? {finals:new Set<string>(),progress:new Set<string>(),ended:false};
+  if(NATIVE_FINAL_EVENTS.has(String(type))) {
+   // A streamed message leaves one revision per delta behind. After its end
+   // the rule above covers all of them, so they need not stay in memory.
+   seen.finals.add(revision);seen.ended=true;seen.progress.clear();
+  } else if(!seen.ended) seen.progress.add(revision);
+  revisions.set(key,seen);
+ }
+ private loadNativeRevisions(): Map<string, NativeSeen> {
+  if(this.nativeRevisions) return this.nativeRevisions;
+  this.nativeRevisions=new Map();
+  // Read newest first but remember oldest first, the order append would have.
+  const found:Array<[unknown,string,string]>=[];
+  for(const entry of entriesBackwardsOnDisk(this.path,'"nativeRevision"')) {
+   if(entry.type!=="event") continue;
+   const old=entry.event as {type?:unknown;nativeKey?:unknown;nativeRevision?:unknown};
+   if(typeof old?.nativeKey==="string" && typeof old.nativeRevision==="string") found.push([old.type,old.nativeKey,old.nativeRevision]);
+  }
+  for(let i=found.length-1;i>=0;i--) this.rememberNative(...found[i]!);
+  return this.nativeRevisions;
+ }
+
+	append(message: LoggedMessageInput, encodedEvent?: string): LoggedMessage {
 		// One clock read for the stamp and, for a real event, the activity mark,
 		// so an entry cannot disagree with the idle timer that may retire it.
 		const now = Date.now();
 		const entry = { ...message, seq: ++this.seqCounter, ts: now } as LoggedMessage;
-		this.entries.push(entry);
-		if (this.entries.length > MEMORY_ENTRIES) {
-			const dropped = this.entries.splice(0, this.entries.length - MEMORY_ENTRIES);
-			const last = dropped[dropped.length - 1];
-			if (last) this.memoryFloor = last.seq + 1;
-		}
+		this.cache(entry, encodedEvent);
 		if (message.type === "status") {
 			this.state = message.state;
 			this.detail = message.detail;
-		} else {
+		} else if (isActivityEvent(message)) {
 			this.lastEvent = now;
 		}
 		if (this.firstConversationSeq === null && isConversationEntry(entry)) {
 			this.firstConversationSeq = entry.seq;
 		}
 		this.persistInOrder(entry);
+		const native = message.type === "event" ? message.event as { type?: unknown; nativeKey?: unknown; nativeRevision?: unknown } : undefined;
+		if (typeof native?.nativeKey === "string" && typeof native.nativeRevision === "string") {
+			// Loaded before remembering: a first load reads this entry back from disk too.
+			this.loadNativeRevisions();
+			this.rememberNative(native.type, native.nativeKey, native.nativeRevision);
+		}
 		return entry;
+	}
+
+	private cache(entry: LoggedMessage, encodedEvent?: string): void {
+		// The runner already supplied the JSON. Charge its bytes and an
+		// allowance for the hub envelope without serializing every delta again.
+		let bytes = MEMORY_BYTES + 1;
+		try {
+			bytes = encodedEvent === undefined
+				? Buffer.byteLength(JSON.stringify(entry))
+				: Buffer.byteLength(encodedEvent) + Buffer.byteLength(entry.sessionId) + 128;
+		} catch { /* A non-JSON local entry cannot be sized for the cache. */ }
+		if (bytes > MEMORY_BYTES) {
+			this.entries.clear();
+			this.cachedBytes = 0;
+			this.memoryFloor = entry.seq + 1;
+			return;
+		}
+		this.entries.set(entry.seq, { entry, bytes });
+		this.cachedBytes += bytes;
+		while (this.cachedBytes > MEMORY_BYTES || this.entries.size > MEMORY_ENTRIES) {
+			this.cachedBytes -= this.entries.get(this.memoryFloor)!.bytes;
+			this.entries.delete(this.memoryFloor);
+			this.memoryFloor++;
+		}
 	}
 
 	/**
@@ -920,18 +1093,22 @@ export class SessionLog {
 	 * memory keeps them whole for a reconnect.
 	 */
 	private persistInOrder(entry: LoggedMessage): void {
+
 		const held = this.heldSnapshot;
 		if (held) {
 			clearTimeout(this.heldTimer);
 			this.heldSnapshot = undefined;
 			// Superseded: its stub is all the file needs.
-			if (!isMessageUpdate(entry)) this.persist(held);
+			const oldKey=held.type==="event" ? (held.event as {nativeKey?:unknown})?.nativeKey : undefined;
+            const newKey=entry.type==="event" ? (entry.event as {nativeKey?:unknown})?.nativeKey : undefined;
+            if (!isMessageUpdate(entry) || oldKey!==newKey) this.persist(held);
 		}
 		if (!isMessageUpdate(entry)) {
 			this.persist(entry);
 			return;
 		}
-		this.persist({ ...entry, event: { type: "message_update" } } as LoggedMessage);
+		const native=entry.type==="event" ? entry.event as {nativeKey?:unknown;nativeRevision?:unknown} : undefined;
+        this.persist({ ...entry, event: { type: "message_update", ...(typeof native?.nativeKey==="string" ? {nativeKey:native.nativeKey,nativeRevision:native.nativeRevision}: {}) } } as LoggedMessage);
 		this.heldSnapshot = entry;
 		this.heldTimer = setTimeout(() => this.flush(), HELD_SNAPSHOT_MS);
 		this.heldTimer.unref();
@@ -948,10 +1125,32 @@ export class SessionLog {
 		if (held) this.persist(held);
 	}
 
+	/** Remove only payloads already represented by a full message in this segment.
+	 * Live events and the in-memory replay remain untouched. Unknown/changed
+	 * messages (including adapters that omit message_end) must stay on disk. */
+	private diskEntry(entry: LoggedMessage): LoggedMessage {
+		if (entry.type !== "event" || !entry.event || typeof entry.event !== "object") return entry;
+		const event = entry.event as Record<string, unknown>;
+		if (["message_start", "message_update", "message_end"].includes(String(event.type)) && event.message) {
+			return { ...entry, event: withoutDelta(event) };
+		}
+		if (event.type !== "turn_end" && event.type !== "agent_end") return entry;
+		const copy = { ...event };
+		const known = (message: unknown): boolean => {
+			const fingerprint = messageFingerprint(message);
+			return fingerprint !== undefined && this.persistedMessages.has(fingerprint);
+		};
+		if (event.type === "turn_end") {
+			if (known(copy.message)) delete copy.message;
+			if (Array.isArray(copy.toolResults) && copy.toolResults.every(known)) delete copy.toolResults;
+		} else if (Array.isArray(copy.messages) && copy.messages.every(known)) delete copy.messages;
+		return { ...entry, event: copy };
+	}
+
 	private persist(entry: LoggedMessage): void {
-		const line = `${JSON.stringify(entry)}\n`;
 		try {
 			if (this.bytesWritten > MAX_LOG_BYTES) {
+				this.persistedMessages.clear();
 				renameSync(this.path, `${this.path}.1`);
 				writeFileSync(this.path, "", { mode: 0o600 });
 				this.bytesWritten = 0;
@@ -959,8 +1158,18 @@ export class SessionLog {
 				this.firstConversationSeq = undefined;
 				this.startTrimmed = undefined;
 			}
+			const line = `${this.needsNewline ? "\n" : ""}${JSON.stringify(this.diskEntry(entry))}\n`;
 			appendFileSync(this.path, line);
+			this.needsNewline = false;
 			this.bytesWritten += Buffer.byteLength(line);
+			const event = entry.type === "event" ? entry.event as { type?: unknown; message?: unknown } : undefined;
+			if (event?.type === "message_end") {
+				const fingerprint = messageFingerprint(event.message);
+				if (fingerprint) {
+					this.persistedMessages.add(fingerprint);
+					if (this.persistedMessages.size > 256) this.persistedMessages.delete(this.persistedMessages.values().next().value!);
+				}
+			}
 		} catch (err) {
 			// Losing durability is bad; taking the live session down with it is worse.
 			process.stderr.write(`[session-log] cannot write ${this.path}: ${(err as Error).message}\n`);
@@ -975,11 +1184,21 @@ export class SessionLog {
 	 */
 	async replay(since: number): Promise<LoggedMessage[]> {
 		if (since >= this.seqCounter) return [];
-		if (since + 1 >= this.memoryFloor) {
-			return this.entries.filter((e) => e.seq > since);
-		}
-		return this.replayFromDisk(since);
+		const entries: LoggedMessage[] = [];
+		await this.visitRange(Math.floor(since) + 1, this.seqCounter, entry => {
+			if (!this.isInheritedNativeEntry(entry)) entries.push(entry);
+		});
+		return entries;
 	}
+
+ /** Hide forked parent context in the view, retaining the complete durable log. */
+ private isInheritedNativeEntry(entry: LoggedMessage): boolean {
+  const native = this.meta.native;
+  if (!native?.subagent || !native.inheritedTurnIds?.length || entry.type !== "event") return false;
+  const event = entry.event as {nativeKey?: string; threadId?: string; turnId?: string};
+  const parts = typeof event.nativeKey === "string" ? event.nativeKey.split("/") : [];
+  return (parts[0] ?? event.threadId) === native.threadId && native.inheritedTurnIds.includes(parts[1] ?? event.turnId ?? "");
+ }
 
 	/**
 	 * A byte-bounded history page ending immediately before `before`.
@@ -1078,7 +1297,10 @@ export class SessionLog {
 			// The last snapshot of each streamed run is the one a page shows. And
 			// only the newest page can end inside the turn that is running now.
 			const collapsed = collapseReplay(parsed).map((entry) => isMessageUpdate(entry) ? inFull(entry) : entry);
-			const source = deferHistoricalSteps(collapsed, ceiling > this.seqCounter);
+			// Hydrate only for child filtering: lightEntry intentionally omits native IDs.
+			const visible = this.meta.native?.subagent && this.meta.native.inheritedTurnIds?.length
+				? collapsed.filter(entry => !this.isInheritedNativeEntry(inFull(entry))) : collapsed;
+			const source = deferHistoricalSteps(visible, ceiling > this.seqCounter);
 			const chosen: HistoryMessage[] = [];
 			let chosenBytes = 0;
 			for (let index = source.length - 1; index >= 0; index--) {
@@ -1168,10 +1390,8 @@ export class SessionLog {
 
 	/** The deferred reasoning blocks from one historical message snapshot. */
 	async reasoningAt(seq: number): Promise<Array<{ index: number; text: string }>> {
-		const inMemory = this.entries.find((entry) => entry.seq === seq);
-		if (inMemory) return reasoningBlocks(inMemory);
 		let blocks: Array<{ index: number; text: string }> = [];
-		await this.scanRange(seq, seq, entry => { blocks = reasoningBlocks(entry); });
+		await this.visitRange(seq, seq, entry => { blocks = reasoningBlocks(entry); });
 		return blocks;
 	}
 
@@ -1191,15 +1411,7 @@ export class SessionLog {
 		const end = Math.min(this.seqCounter, Math.floor(through));
 		if (end < start) return { entries: [], omitted: 0 };
 		const steps = new StepWindowBuilder(limits);
-		if (start >= this.memoryFloor) {
-			for (const entry of this.entries) {
-				if (entry.seq < start) continue;
-				if (entry.seq > end) break;
-				steps.add(entry);
-			}
-		} else {
-			await this.scanRange(start, end, (entry) => steps.add(entry));
-		}
+		await this.visitRange(start, end, entry => { if (!this.isInheritedNativeEntry(entry)) steps.add(entry); });
 		return steps.result();
 	}
 
@@ -1262,18 +1474,26 @@ export class SessionLog {
 		return this.firstConversationSeq ?? undefined;
 	}
 
-	private async replayFromDisk(since: number): Promise<LoggedMessage[]> {
-		const out: LoggedMessage[] = [];
-		try {
-			await this.scanRange(since + 1, this.seqCounter, entry => out.push(entry), true);
-		} catch (err) {
-			process.stderr.write(`[session-log] cannot replay ${this.path}: ${(err as Error).message}\n`);
-			// Fall back to whatever memory still holds rather than returning nothing.
-			return this.entries.filter((e) => e.seq > since);
+	/** Capture the memory suffix before awaiting disk. An oversized snapshot
+	 * stays readable while persistInOrder still holds its only complete copy. */
+	private async visitRange(from: number, through: number, visit: (entry: LoggedMessage) => void): Promise<void> {
+		const held = this.heldSnapshot;
+		const floor = Math.min(this.memoryFloor, held?.seq ?? this.memoryFloor);
+		const diskEnd = Math.min(through, floor - 1);
+		const recent: LoggedMessage[] = [];
+		const end = Math.min(through, this.seqCounter);
+		for (let seq = Math.max(floor, from); seq <= end; seq++) {
+			const entry = held?.seq === seq ? held : this.entries.get(seq)?.entry;
+			if (entry) recent.push(entry);
 		}
-		// The newest snapshot is only a stub on disk until the stream moves on.
-		if (this.heldSnapshot && this.heldSnapshot.seq > since) out.push(this.heldSnapshot);
-		return out;
+		if (from <= diskEnd) {
+			try {
+				await this.scanRange(from, diskEnd, visit);
+			} catch (err) {
+				process.stderr.write(`[session-log] cannot read ${this.path}: ${(err as Error).message}\n`);
+			}
+		}
+		for (const entry of recent) visit(entry);
 	}
 
 	/**
@@ -1287,7 +1507,7 @@ export class SessionLog {
 	 * at byte zero. Opening a step group near the end of a 256 MB log otherwise
 	 * meant parsing the whole log to reach it.
 	 */
-	private async scanRange(from: number, through: number, visit: (entry: LoggedMessage) => void, rethrow = false): Promise<void> {
+	private async scanRange(from: number, through: number, visit: (entry: LoggedMessage) => void): Promise<void> {
 		const offset = this.offsetBefore(from);
 		for (const segment of logSegments(this.path)) {
 			if (segment.start + segment.size <= offset || segment.size === 0) continue;
@@ -1306,8 +1526,7 @@ export class SessionLog {
 					}
 				}
 			} catch (err) {
-				if (rethrow) throw err;
-				process.stderr.write(`[session-log] cannot read steps from ${this.path}: ${(err as Error).message}\n`);
+				process.stderr.write(`[session-log] cannot read ${segment.path}: ${(err as Error).message}\n`);
 			} finally {
 				// Leaving the range early is the normal case, and the iterator only
 				// closes the interface — the file handle underneath it stays open.
@@ -1320,8 +1539,10 @@ export class SessionLog {
 	summary(): SessionSummary {
 		return {
 			task: this.meta.task,
+            piAccounts: this.meta.piAccounts, piAccountSwitch: this.meta.piAccountSwitch, piAccountError: this.meta.piAccountError,
 			sessionId: this.meta.sessionId,
 			host: this.meta.host,
+            publicHost: this.meta.publicHost, native: this.meta.native,
 			...(this.meta.targetCluster ? { targetCluster: this.meta.targetCluster } : {}),
 			cwd: this.meta.cwd,
 			state: this.state,

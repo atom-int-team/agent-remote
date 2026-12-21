@@ -37,9 +37,10 @@ Options:
   -h, --help         show this help
 
 Environment equivalents: AGENT_REMOTE_VPS_HOST and AGENT_REMOTE_VPS_DIR.
-AGENT_REMOTE_AGENT_CONFIG_DIRS (space-separated, default .pi) names the agent
-config directories the cluster extensions are synchronized into, for a
-Pi-family build that reads its own.
+AGENT_REMOTE_AGENT_CONFIG_DIRS (space-separated) overrides the agent config
+directories for extension sync. By default, sync covers .pi and directories
+inferred from configured history_dirs, on local and remote hosts. The bundled
+Codex shim and its model catalog are synchronized too.
 
 Only the currently checked-out working tree is synced. Commits that exist only
 on another branch are not included until that branch is checked out or merged.
@@ -95,9 +96,15 @@ fi
 }
 
 remote_quote() {
-	printf "'%s'" "${1//\'/\'\\\'\'}"
+	# Avoid Bash 3.2's replacement-string quoting differences (macOS).
+	local rest="$1"
+	printf "'"
+	while [[ "$rest" == *"'"* ]]; do
+		printf '%s%s' "${rest%%\'*}" "'\"'\"'"
+		rest="${rest#*\'}"
+	done
+	printf "%s'" "$rest"
 }
-
 echo "Syncing $REPO_DIR/ -> $VPS_HOST:$VPS_DIR/"
 $DELETE && echo "Remote deletion is enabled for non-excluded files."
 

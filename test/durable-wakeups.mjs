@@ -11,7 +11,7 @@ const send = id => notifier.deliver({ event: 'watch_fired', title: id, body: 'Ve
 try {
 	await send('a'); await send('b'); await send('a'); now += 1000; await notifier.flushWakeups(); assert.equal(prompts.length, 0);
 	notifier.stop(); notifier = new Notifier(opts); busy = false; fail = true; await notifier.flushWakeups(); assert.equal(prompts.length, 0);
-	fail = false; await notifier.flushWakeups(); assert.equal(prompts.length, 1); assert.match(prompts[0].message, /\[a\]/); assert.match(prompts[0].message, /\[b\]/); assert.equal(prompts[0].opts.origin, 'wake');
+	fail = false; await notifier.flushWakeups(); assert.equal(prompts.length, 0, 'a failed delivery backs off instead of retrying on the next tick'); now += 35_000; await notifier.flushWakeups(); assert.equal(prompts.length, 1); assert.match(prompts[0].message, /\[a\]/); assert.match(prompts[0].message, /\[b\]/); assert.equal(prompts[0].opts.origin, 'wake');
 	await send('a'); now += 1000; await notifier.flushWakeups(); assert.equal(prompts.length, 1);
 	await send('c'); now += 1000; await notifier.flushWakeups(); assert.equal(prompts.length, 1);
 	notifier.stop(); notifier = new Notifier(opts); now += 3600001; await notifier.flushWakeups(); assert.equal(prompts.length, 2); assert.match(prompts[1].message, /\[c\]/);

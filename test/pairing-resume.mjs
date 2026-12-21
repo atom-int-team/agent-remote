@@ -169,7 +169,7 @@ try {
     await context.addInitScript((value) => localStorage.setItem('agent-remote.token', value), token);
     await page.goto(`${base}/#/s/${id}`);
     await page.locator('#resume').waitFor();
-    await page.locator('#reasoning').waitFor();
+    await page.locator('#reasoning-value').waitFor();
     await page.waitForFunction(() => document.querySelectorAll('#transcript .item').length >= 24);
     assert.match(await page.locator('#resume-status').innerText(), /Session stopped/);
     assert.equal(await page.locator('#resume-status').getAttribute('data-tone'), 'neutral');
@@ -222,7 +222,10 @@ try {
     changeState('running', 'resumed');
     await page.locator('#input').waitFor();
     assert.equal(await page.locator('#input').inputValue(), 'Keep this draft while stopped');
-    await page.locator('#input').press('Enter');
+    if (width < 800) {
+      if (await page.locator('.draft-preview').isVisible()) await page.locator('.draft-preview').click();
+      await page.locator('#send').click();
+    } else await page.locator('#input').press('Enter');
     await page.waitForFunction(() => document.querySelector('#input').value === '');
     assert.equal(prompts.at(-1)?.message, 'Keep this draft while stopped');
     if (width === 1280 && theme === 'light') {

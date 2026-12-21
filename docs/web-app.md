@@ -106,7 +106,8 @@ Good to know:
 
 | Keys | Action |
 |---|---|
-| **Enter** | send |
+| **Enter** on a phone or tablet | new line (tap **↑** to send) |
+| **Enter** on a desktop | send |
 | **Shift+Enter** | new line |
 | **Ctrl+B** (**⌘B** on a Mac) | show or hide the sidebar |
 | **Ctrl+K** (**⌘K**) | search your conversations |

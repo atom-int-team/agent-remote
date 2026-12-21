@@ -59,6 +59,16 @@ async function hub(path: string, init: RequestInit = {}): Promise<Response> {
 	return fetch(path, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
 }
 
+async function readPushResponse(res: Response): Promise<{ publicKey: string; devices: number }> {
+	if (res.status === 401) throw new Error("This device is no longer paired with the hub.");
+	if (!res.headers.get("content-type")?.includes("application/json")) {
+		throw new Error("The hub returned a page instead of notification settings. Update the hub and check that notifications are enabled.");
+	}
+	const body = await res.json();
+	if (!res.ok) throw new Error(body.error ?? `Notification request failed (HTTP ${res.status}).`);
+	return body;
+}
+
 export type PushState =
 	| { kind: "unsupported"; reason: string }
 	| { kind: "needs-install" }
@@ -81,13 +91,9 @@ export async function currentState(): Promise<PushState> {
 	// Ask the hub rather than trusting the browser: a subscription the hub has
 	// pruned still looks live from here, and that is precisely the state where
 	// the user believes they are covered and is not.
-	try {
-		const res = await hub("/push/key");
-		const { devices } = (await res.json()) as { devices: number };
-		return { kind: "on", devices };
-	} catch {
-		return { kind: "on", devices: 0 };
-	}
+	const res = await hub("/push/key");
+	const { devices } = await readPushResponse(res);
+	return { kind: "on", devices };
 }
 
 /** Subscribe this device. Must be called from a user gesture. */
@@ -99,8 +105,7 @@ export async function enablePush(): Promise<PushState> {
 
 	const registration = await readyWorker();
 	const keyRes = await hub("/push/key");
-	if (!keyRes.ok) throw new Error(keyRes.status === 401 ? "This device is no longer paired with the hub." : `The hub refused the key request (HTTP ${keyRes.status}).`);
-	const { publicKey } = (await keyRes.json()) as { publicKey: string };
+	const { publicKey } = await readPushResponse(keyRes);
 
 	// Re-subscribing under a different VAPID key throws, so an existing
 	// subscription from an older key has to go first. This is the upgrade path
@@ -120,8 +125,7 @@ export async function enablePush(): Promise<PushState> {
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify(subscription.toJSON()),
 	});
-	if (!res.ok) throw new Error(`The hub rejected this device (HTTP ${res.status}).`);
-	const { devices } = (await res.json()) as { devices: number };
+	const { devices } = await readPushResponse(res);
 	return { kind: "on", devices };
 }
 

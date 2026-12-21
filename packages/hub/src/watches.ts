@@ -17,12 +17,14 @@
  *
  * Three things here are load-bearing and easy to get wrong:
  *
- *  - **`squeue` going quiet is not success.** It returns nothing at all once a
- *    job leaves the queue, and "gone" does not distinguish COMPLETED from
- *    FAILED from TIMEOUT from CANCELLED. The terminal state comes from `sacct`,
- *    and where accounting is disabled `sacct` returns nothing either — then the
- *    honest notification says the final state is unavailable rather than
- *    cheerfully reporting completion.
+ *  - **`squeue` going quiet is not success.** Plain `squeue -j` returns nothing
+ *    once a job ends, and "gone" does not distinguish COMPLETED from FAILED
+ *    from TIMEOUT from CANCELLED. The controller keeps the final state for
+ *    MinJobAge (300 s by default) and `squeue -t all` shows it; after that it
+ *    comes from `sacct`. Where neither answers, the honest notification says
+ *    the final state is unavailable rather than cheerfully reporting
+ *    completion — and an `squeue` that failed is a failed poll, never "gone".
+ *    An array is every one of its tasks, not the first row.
  *  - **A watch that has been failing must say so.** Silence is what a watch
  *    with nothing to report looks like, so a broken one is invisible in exactly
  *    the channel it would have reported success in. That is not a hardening
@@ -75,6 +77,16 @@ export interface WatchRecord {
 	lastState?: string;
 	/** `slurm_job`: Slurm's estimate of when a pending job starts, in epoch ms, as of the last poll. */
 	startsAt?: number;
+	/**
+	 * `slurm_job`: known tasks and their latest observed states, by task id. The controller
+	 * forgets a task minutes after it ends, so without accounting an array's
+	 * early failure would be gone by the time its last task finishes.
+	 */
+	slurmTasks?: Record<string, { state: string; exitCode?: string }>;
+	/** Membership exceeded the bounded record; never infer complete coverage. */
+	slurmTasksOverflow?: boolean;
+	/** Keep a failure witness even when the detailed record is full. */
+	slurmOverflowFailure?: { id: string; state: string };
 	/** kind = "session": only output after this seq counts as an answer. */
 	sinceSeq?: number;
 	failures: number;
@@ -179,6 +191,136 @@ const TERMINAL_SLURM = new Set([
 	"REVOKED",
 	"SPECIAL_EXIT",
 ]);
+/** Which state names a mixed array, most telling first: the one a reader must not miss. */
+const SLURM_SEVERITY = ["OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL", "FAILED", "TIMEOUT", "DEADLINE", "PREEMPTED", "CANCELLED", "REVOKED", "SPECIAL_EXIT"];
+/** A host whose `sacct` failed is asked again after this, not never. */
+const ACCOUNTING_RETRY_MS = 15 * 60_000;
+/** Bounds the persisted record for a very large array. */
+const MAX_REMEMBERED_TASKS = 1000;
+
+interface SlurmTask {
+	/** `8213`, `8213_4`, or a pending range such as `8213_[5-9%2]`. */
+	id: string;
+	state: string;
+	exitCode?: string;
+	elapsed?: string;
+	start?: string;
+	where?: string;
+}
+
+const lastLine = (text: string): string => text.trim().split("\n").pop()?.trim() ?? "";
+/** `CANCELLED by 1000` → `CANCELLED`; a fixed-width `CANCELLED+` too. */
+const slurmState = (raw: string): string => raw.trim().split(/\s+/)[0]?.replace(/\+$/, "").toUpperCase() || "UNKNOWN";
+
+/** `%i|%T|%M|%S|%R`, split on `|` because `%R` can contain spaces. */
+function parseQueue(stdout: string): SlurmTask[] {
+	return stdout.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+		const [id = "", state = "", elapsed = "", start = "", ...rest] = line.split("|");
+		return { id, state: slurmState(state), elapsed, start, where: rest.join("|").trim() };
+	});
+}
+
+/** `sacct -X -P -o JobID,State,ExitCode`: one row per job, or per array task. */
+function parseAccounting(stdout: string): SlurmTask[] {
+	return stdout.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+		const [id = "", state = "", exitCode = ""] = line.split("|");
+		return { id, state: slurmState(state), exitCode: exitCode || undefined };
+	});
+}
+
+/** `8213_[0-9%2]` is ten tasks waiting as one line; anything else is one. */
+function taskCount(id: string): number {
+	const range = /_\[(.+)\]$/.exec(id)?.[1];
+	if (!range) return 1;
+	let count = 0;
+	for (const part of range.replace(/%\d+$/, "").split(",")) {
+		const span = /^(\d+)-(\d+)(?::(\d+))?$/.exec(part);
+		count += span ? Math.floor((Number(span[2]) - Number(span[1])) / Math.max(1, Number(span[3] ?? 1))) + 1 : 1;
+	}
+	return count;
+}
+
+/** Expand pending ranges only up to the storage bound, marking incomplete coverage. */
+function expandTasks(tasks: SlurmTask[]): { tasks: SlurmTask[]; overflow: boolean } {
+	const result: SlurmTask[] = [];
+	let overflow = false;
+	for (const task of tasks) {
+		const match = /^(\d+)_\[(.+)\]$/.exec(task.id);
+		if (!match) { result.push(task); continue; }
+		let expanded = 0;
+		for (const part of match[2]!.replace(/%\d+$/, "").split(",")) {
+			const span = /^(\d+)(?:-(\d+)(?::(\d+))?)?$/.exec(part);
+			if (!span) { overflow = true; continue; }
+			const first = Number(span[1]), last = Number(span[2] ?? span[1]), step = Math.max(1, Number(span[3] ?? 1));
+			if (last < first) { overflow = true; continue; }
+			for (let i = first; i <= last; i += step) {
+				if (expanded >= MAX_REMEMBERED_TASKS) { overflow = true; break; }
+				result.push({ ...task, id: `${match[1]}_${i}` });
+				expanded++;
+			}
+		}
+	}
+	return { tasks: result, overflow };
+}
+
+const isArray = (tasks: SlurmTask[]): boolean => tasks.length > 1 || tasks.some((task) => taskCount(task.id) > 1);
+
+/** Later sources win on state; an exit code is kept from whichever had one. */
+function mergeTasks(...sources: SlurmTask[][]): SlurmTask[] {
+	const merged = new Map<string, SlurmTask>();
+	for (const task of sources.flat()) {
+		const before = merged.get(task.id);
+		merged.set(task.id, { ...before, ...task, exitCode: task.exitCode ?? before?.exitCode, elapsed: task.elapsed || before?.elapsed });
+	}
+	return [...merged.values()];
+}
+
+/** "1 RUNNING, 3 PENDING, 2 COMPLETED": what is still going, then what has ended. */
+function countStates(tasks: SlurmTask[]): string {
+	const counts = new Map<string, number>();
+	for (const task of tasks) counts.set(task.state, (counts.get(task.state) ?? 0) + taskCount(task.id));
+	const ended = (state: string) => (TERMINAL_SLURM.has(state) ? 1 : 0);
+	return [...counts].sort(([a], [b]) => ended(a) - ended(b)).map(([state, count]) => `${count} ${state}`).join(", ");
+}
+
+/** A job still queued or running. An array reads as its most advanced task, then the tally. */
+function slurmActive(active: SlurmTask[], all: SlurmTask[]): Observation {
+	const lead = active.find((task) => task.state === "RUNNING") ?? active[0]!;
+	const { state, elapsed = "", start = "", where = "" } = lead;
+	// `%R` is why a job waits, already in parentheses, or the nodes it runs
+	// on. A pending job's `%M` is always 0:00, which is not a runtime.
+	const reason = /^\(.*\)$/.test(where) ? where.slice(1, -1) : "";
+	const nodes = reason || !where ? "" : where;
+	const ran = state !== "PENDING" && elapsed && elapsed !== "0:00" ? ` after ${elapsed}` : "";
+	// "N/A" or "Unknown" until the scheduler has placed the job.
+	const startsAt = state === "PENDING" && /^\d{9,}$/.test(start) ? Number(start) * 1000 : undefined;
+	const tally = isArray(all) ? ` — array: ${countStates(all)}` : "";
+	return {
+		state,
+		done: false,
+		summary: `${state}${nodes ? ` on ${nodes}` : ""}${ran}${reason && reason !== "None" && reason !== "null" ? ` (${reason})` : ""}${tally}`,
+		startsAt,
+	};
+}
+
+/** Every task has ended. Any task that did not complete names the whole. */
+function slurmFinished(tasks: SlurmTask[], caveat?: string): Observation {
+	const exit = (task: SlurmTask) => (task.exitCode && task.exitCode !== "0:0" ? ` (exit ${task.exitCode})` : "");
+	const unfinished = tasks.filter((task) => task.state !== "COMPLETED");
+	const rank = (state: string) => (SLURM_SEVERITY.includes(state) ? SLURM_SEVERITY.indexOf(state) : SLURM_SEVERITY.length);
+	const state = unfinished.map((task) => task.state).sort((a, b) => rank(a) - rank(b))[0] ?? "COMPLETED";
+	if (!isArray(tasks)) {
+		const task = tasks[0]!;
+		return { state, done: true, summary: `Finished as ${state}${task.elapsed ? ` after ${task.elapsed}` : ""}${exit(task)}.${caveat ? ` ${caveat}` : ""}` };
+	}
+	const listed = unfinished.slice(0, 8).map((task) => `${task.id} ${task.state}${exit(task)}`);
+	const more = unfinished.length > listed.length ? `, and ${unfinished.length - listed.length} more` : "";
+	return {
+		state,
+		done: true,
+		summary: `Array finished: ${countStates(tasks)}.${listed.length ? ` Did not complete: ${listed.join(", ")}${more}.` : ""}${caveat ? ` ${caveat}` : ""}`,
+	};
+}
 
 export class WatchRegistry {
 	private readonly config: Config;
@@ -207,8 +349,12 @@ export class WatchRegistry {
 		const history = [...this.watches.values()].filter(w => !["active", "paused"].includes(w.status ?? "active")).sort((a, b) => b.createdAt - a.createdAt);
 		for (const old of history.slice(100)) this.forget(old.id);
 	}
-	/** Hosts whose `sacct` returned nothing usable. Detected once, then cached. */
-	private accountingUnavailable = new Set<string>();
+	/**
+	 * Hosts whose `sacct` just failed, and why, until a retry is due. Expires: a
+	 * database restart must not turn every later job into "unavailable" for the
+	 * life of the hub.
+	 */
+	private accountingDown = new Map<string, { until: number; reason: string }>();
 	private timer?: NodeJS.Timeout;
 	/** Guards re-entry: one slow ssh must not stack ticks on top of itself. */
 	private polling = new Set<string>();
@@ -651,65 +797,134 @@ export class WatchRegistry {
 	}
 
 	/**
-	 * `squeue` for liveness, `sacct` for the truth.
+	 * The controller first, accounting second, never the silence.
 	 *
-	 * The sharp edge: `squeue -j <id>` returns nothing once the job leaves the
-	 * queue, and nothing is not a state. Reporting "done" off an empty `squeue`
-	 * would call a job that hit its walltime a success.
+	 * `squeue -t all` answers for a job until MinJobAge after it ends, with the
+	 * real final state; `sacct` answers after that, where the cluster keeps
+	 * accounting at all. The sharp edges: an empty `squeue` is only "gone" when
+	 * squeue itself succeeded, and an array is done only when every task is.
 	 */
 	private async observeSlurm(watch: WatchRecord): Promise<Observation> {
+		const host = watch.host ?? "";
 		const alias = this.aliasFor(watch.host);
-		const selector = watch.spec.jobId ? `-j ${shellQuote(watch.spec.jobId)}` : `-n ${shellQuote(watch.spec.jobName ?? "")}`;
+		const jobId = watch.spec.jobId;
+		const selector = jobId ? `-j ${shellQuote(jobId)}` : `-n ${shellQuote(watch.spec.jobName ?? "")}`;
 		// `%S` is when a pending job is expected to start. SLURM_TIME_FORMAT=%s asks
 		// for it in epoch seconds: by default it is the cluster's local time with no
-		// zone, which nobody reading it on a phone elsewhere could place. The fields
-		// are split on `|` because `%R` can contain spaces.
-		const queued = await this.run(alias, `SLURM_TIME_FORMAT=%s squeue -h ${selector} -o '%T|%M|%S|%R' 2>/dev/null || true`);
-		const line = queued.stdout.trim().split("\n")[0]?.trim();
-
-		if (line) {
-			const [state = "UNKNOWN", elapsed = "", start = "", ...rest] = line.split("|");
-			if (!TERMINAL_SLURM.has(state)) {
-				// `%R` is why a job waits, already in parentheses, or the nodes it runs
-				// on. A pending job's `%M` is always 0:00, which is not a runtime.
-				const where = rest.join("|").trim();
-				const reason = /^\(.*\)$/.test(where) ? where.slice(1, -1) : "";
-				const nodes = reason || !where ? "" : where;
-				const ran = state !== "PENDING" && elapsed && elapsed !== "0:00" ? ` after ${elapsed}` : "";
-				// "N/A" or "Unknown" until the scheduler has placed the job.
-				const startsAt = state === "PENDING" && /^\d{9,}$/.test(start) ? Number(start) * 1000 : undefined;
-				return {
-					state,
-					done: false,
-					summary: `${state}${nodes ? ` on ${nodes}` : ""}${ran}${reason && reason !== "None" && reason !== "null" ? ` (${reason})` : ""}`,
-					startsAt,
-				};
-			}
-			return { state, done: true, summary: `Finished as ${state}${elapsed ? ` after ${elapsed}` : ""}.` };
+		// zone, which nobody reading it on a phone elsewhere could place.
+		const queued = await this.run(alias, `SLURM_BITSTR_LEN=0 SLURM_TIME_FORMAT=%s squeue -h -t all ${selector} -o '%i|%T|%M|%S|%R'`);
+		// A job the controller has already forgotten is exit 1 with this message.
+		// Anything else non-zero is a controller that did not answer, and reading
+		// its empty output as "the job left" once called a running job finished.
+		if (queued.code !== 0 && !/invalid job id/i.test(queued.stderr)) {
+			throw new WatchError(`squeue failed on ${host}: ${lastLine(queued.stderr) || `exit ${queued.code}`}`);
 		}
+		const expanded = expandTasks(queued.code === 0 ? parseQueue(queued.stdout) : []);
+		if (expanded.overflow) watch.slurmTasksOverflow = true;
+		const queue = expanded.tasks;
+		const seen = this.rememberTasks(watch, queue);
+		const active = queue.filter((task) => !TERMINAL_SLURM.has(task.state));
+		if (active.length) return slurmActive(active, mergeTasks(seen, queue));
 
-		// Gone from the queue. Now find out how it went.
-		if (!watch.spec.jobId) {
+		if (!jobId) {
+			if (seen.length || queue.length) return this.finishSlurm(watch, mergeTasks(seen, queue));
 			return { state: "GONE", done: true, summary: "No job with that name is in the queue any more." };
 		}
-		if (this.accountingUnavailable.has(watch.host ?? "")) {
-			return { state: "GONE", done: true, summary: "The job left the queue (final state unavailable — accounting is off on this cluster)." };
+
+		// The controller already confirms success for this exact job (or explicitly
+		// selected array task). Array totals and failure exit codes need accounting.
+		const only = queue.length === 1 ? queue[0] : undefined;
+		if (only?.id === jobId && only.state === "COMPLETED" && seen.length === 1 && !watch.slurmTasksOverflow) {
+			return slurmFinished(queue);
 		}
 
-		const acct = await this.run(alias, `sacct -j ${shellQuote(watch.spec.jobId)} -o State,ExitCode -n -X 2>/dev/null || true`);
-		const row = acct.stdout.trim().split("\n")[0]?.trim();
-		if (!row) {
-			// Detected once per host and cached: asking every poll on a cluster
-			// without accounting is a second ssh for a permanently empty answer.
-			this.accountingUnavailable.add(watch.host ?? "");
-			return { state: "GONE", done: true, summary: "The job left the queue (final state unavailable — sacct returned nothing)." };
+		const accounting = await this.accounting(host, alias, jobId);
+		// ssh dropped before sacct could answer. The controller's final state
+		// from this poll stands on its own; with none, that is a failed poll to
+		// retry, not "unavailable" — the next attempt may well get the record.
+		if (accounting.transient && !queue.length) throw new WatchError(accounting.transient);
+		const tasks = mergeTasks(seen, accounting.tasks, queue);
+		if (!tasks.length) {
+			return {
+				state: "GONE",
+				done: true,
+				summary: accounting.unavailable
+					? `The job left the queue; its final state is unavailable (sacct: ${accounting.unavailable}).`
+					: "The job left the queue, and neither squeue nor sacct has a record of it.",
+			};
 		}
-		const [state = "GONE", exitCode = ""] = row.split(/\s+/);
-		return {
-			state,
-			done: true,
-			summary: `Finished as ${state}${exitCode && exitCode !== "0:0" ? ` (exit ${exitCode})` : ""}.`,
-		};
+		return this.finishSlurm(watch, tasks, accounting.unavailable);
+	}
+
+	private finishSlurm(watch: WatchRecord, tasks: SlurmTask[], unavailable?: string): Observation {
+		const missing = tasks.filter(task => !TERMINAL_SLURM.has(task.state));
+		const terminal = tasks.filter(task => TERMINAL_SLURM.has(task.state));
+		const resolved = tasks.find(task => task.id === watch.slurmOverflowFailure?.id);
+		if (resolved && (!TERMINAL_SLURM.has(resolved.state) || resolved.state === "COMPLETED")) watch.slurmOverflowFailure = undefined;
+		const failure = watch.slurmOverflowFailure;
+		const incomplete = missing.length > 0 || watch.slurmTasksOverflow;
+		const caveats = [
+			missing.length ? `Final outcomes unknown for ${missing.length} previously observed tasks: ${missing.slice(0, 8).map(t => t.id).join(", ")}.` : "",
+			watch.slurmTasksOverflow ? "Task tracking limit exceeded; totals and final outcomes are incomplete." : "",
+			unavailable ? `Accounting unavailable: ${unavailable}.` : "",
+		].filter(Boolean).join(" ");
+		if (failure && !terminal.some(t => t.id === failure.id)) terminal.push(failure);
+		if (incomplete) {
+			const failed = terminal.filter(t => t.state !== "COMPLETED");
+			if (failed.length) {
+				const outcome = slurmFinished(failed);
+				return { ...outcome, summary: `Observed failures: ${failed.slice(0, 8).map(t => `${t.id} ${t.state}`).join(", ")}. ${caveats}` };
+			}
+			return { state: "GONE", done: true, summary: `The job left the queue; its overall final state is unknown. ${caveats}` };
+		}
+		return slurmFinished(terminal, caveats || undefined);
+	}
+
+	/** Persist membership as well as outcomes so purged tasks cannot disappear from the audit. */
+	private rememberTasks(watch: WatchRecord, queue: SlurmTask[]): SlurmTask[] {
+		const seen = { ...watch.slurmTasks };
+		let count = Object.keys(seen).length;
+		for (const task of queue) {
+			if (task.id === watch.slurmOverflowFailure?.id && (!TERMINAL_SLURM.has(task.state) || task.state === "COMPLETED")) watch.slurmOverflowFailure = undefined;
+			if (!(task.id in seen) && count >= MAX_REMEMBERED_TASKS) {
+				watch.slurmTasksOverflow = true;
+				if (TERMINAL_SLURM.has(task.state) && task.state !== "COMPLETED") {
+					const previous = watch.slurmOverflowFailure;
+					if (!previous || SLURM_SEVERITY.indexOf(task.state) < SLURM_SEVERITY.indexOf(previous.state)) {
+						watch.slurmOverflowFailure = { id: task.id, state: task.state };
+					}
+				}
+				continue;
+			}
+			if (!(task.id in seen)) count++;
+			seen[task.id] = { state: task.state, exitCode: task.exitCode };
+		}
+		if (count) watch.slurmTasks = seen;
+		return Object.entries(seen).map(([id, task]) => ({ id, ...task }));
+	}
+
+	/** What `sacct` knows, or why it could not say. A failure is retried later, not cached for good. */
+	private async accounting(host: string, alias: string, jobId: string): Promise<{ tasks: SlurmTask[]; unavailable?: string; transient?: string }> {
+		const down = this.accountingDown.get(host);
+		if (down && down.until > this.now()) return { tasks: [], unavailable: down.reason };
+		// `-P`: fixed-width columns cut OUT_OF_MEMORY to OUT_OF_ME+.
+		const res = await this.exec(alias, `sacct -j ${shellQuote(jobId)} -X -n -P -o JobID,State,ExitCode`, EXEC_TIMEOUT_MS);
+		// ssh failing or timing out says nothing about accounting, so it is not
+		// recorded against the host: that would answer every job there
+		// "unavailable" for the next 15 min. 127 is not among them: that is a
+		// cluster with no sacct at all.
+		if (res.code === 255 || res.code === 124) {
+			const reason = lastLine(res.stderr) || `ssh to ${alias} failed (exit ${res.code})`;
+			return { tasks: [], unavailable: reason, transient: reason };
+		}
+		if (res.code !== 0) {
+			const reason = lastLine(res.stderr).replace(/^sacct: error: /, "") || `exit ${res.code}`;
+			this.accountingDown.set(host, { until: this.now() + ACCOUNTING_RETRY_MS, reason });
+			this.log(`[watch] sacct failed on ${host}: ${reason}`);
+			return { tasks: [], unavailable: reason };
+		}
+		this.accountingDown.delete(host);
+		return { tasks: parseAccounting(res.stdout) };
 	}
 
 	/**

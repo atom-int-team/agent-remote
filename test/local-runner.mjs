@@ -17,6 +17,11 @@ try {
   const config = loadConfig(configPath);
   runner = new LocalRunner(config.hosts.local, { stateDir: root, idleTimeoutMinutes: 1, log() {} }, root);
   const handle = await runner.ensure(() => {});
+  // A local runner has no allocation to give back: no idle exit (the link would
+  // rebuild it a second later), and no outliving the hub either.
+  const argv = runner.child.spawnargs;
+  assert.equal(argv[argv.indexOf('--idle-timeout') + 1], '0');
+  assert.equal(argv[argv.indexOf('--parent-pid') + 1], String(process.pid));
   assert.equal(handle.localPort, 0);
   assert.ok(handle.socketPath);
   assert.equal(statSync(dirname(handle.socketPath)).mode & 0o777, 0o700);

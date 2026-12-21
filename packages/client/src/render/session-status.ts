@@ -70,3 +70,19 @@ export function connectionStatus(session: SessionSummary | undefined, connection
 	const labels = { running: "Connected", starting: "Starting…", queued: "Waiting in queue…", reconnecting: "Reconnecting…", archived: "Archived" };
 	return { label: labels[session.state], tone: "neutral" };
 }
+
+/** Connection health is independent of an interrupted model response. */
+export function connectionIndicator(session: SessionSummary | undefined, connection: ConnectionState): "connected" | "connecting" | "error" | "disconnected" {
+ if (session?.state === "archived") return "disconnected";
+ if (connection === "offline") return "error";
+ if (connection !== "online" || !session) return "connecting";
+ if (session.state === "dead") return sessionEndStatus(session.detail ?? "").tone === "error" ? "error" : "disconnected";
+ if (connectionStatus(session, connection).label === "Paused") return "disconnected";
+ if (session.state === "running") return "connected";
+ return "connecting";
+}
+
+/** Two cable ends; a visible gap distinguishes disconnected states without color. */
+export function cableIcon(connected: boolean): string {
+ return `<svg class="cable-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g transform="rotate(-40 12 12)"><path d="M2 12h${connected ? '4' : '2'}m0-3v6h3a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z"/><path d="M22 12h-${connected ? '4' : '2'}m0-3v6h-3a3 3 0 0 1-3-3 3 3 0 0 1 3-3Z"/>${connected ? '' : '<path d="M9 10h2m-2 4h2"/>'}</g></svg>`;
+}

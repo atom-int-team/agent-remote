@@ -196,5 +196,22 @@ try {
   rmSync(dir2, { recursive: true, force: true });
 }
 
+// Disabled notifications must still own /push/*, never return the SPA HTML.
+{
+  const { createHttpServer } = await import("../packages/hub/dist/http.js");
+  const server = createHttpServer({ root: "/unused", log: () => {}, routes: [createPushRoute({ token: "test-token", log: () => {} })] });
+  await new Promise(r => server.listen(0, "127.0.0.1", r));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    for (const path of ["/push/key", "/push/subscribe"]) {
+      const res = await fetch(base + path, { method: path.endsWith("subscribe") ? "POST" : "GET", headers: { authorization: "Bearer test-token" } });
+      const body = await res.json();
+      check(`disabled ${path} returns a clear JSON error`, res.status === 503 && body.error.includes("disabled"));
+    }
+    const res = await fetch(base + "/push/key");
+    check("disabled push still requires pairing", res.status === 401);
+  } finally { await new Promise(r => server.close(r)); }
+}
+
 console.log(failures ? `\n${failures} failed` : "\nall passed");
 process.exit(failures ? 1 : 0);

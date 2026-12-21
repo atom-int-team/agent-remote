@@ -8,7 +8,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultAgentBinary, type HostConfig } from "../config.js";
@@ -44,16 +44,22 @@ export class LocalRunner implements HostRunner {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		// A short private path also works under systemd PrivateTmp and avoids the
 		// Unix socket path-length limit when the state directory is deeply nested.
-		const socketDir = mkdtempSync(join(tmpdir(), "ar-runner-"));
+		const socketDir = mkdtempSync(join(realpathSync(tmpdir()), "ar-runner-"));
 		chmodSync(socketDir, 0o700);
 		const socketPath = join(socketDir, "control.sock");
 
+		// No idle timeout. On a cluster it gives an allocation back; here there is
+		// nothing to give back, and the link rebuilt the runner a second after it
+		// left — 310 pointless restarts in two weeks on the VPS. What the timeout
+		// also did, clean up a runner whose hub died, is --parent-pid's job: a
+		// restarted hub never re-adopts its old runner, it spawns a new one.
 		const args = [
 			clusterAsset("runner.py"),
 			"--socket", socketPath,
 			"--agent-command", defaultAgentBinary(this.config),
-			"--endpoint", join(dir, "endpoint.json"),
-			"--idle-timeout", String(this.deps.idleTimeoutMinutes * 60),
+			"--endpoint", join(realpathSync(dir), "endpoint.json"),
+			"--idle-timeout", "0",
+			"--parent-pid", String(process.pid),
 		];
 		const child = spawn("python3", args, {
 			stdio: ["ignore", "ignore", "pipe"],

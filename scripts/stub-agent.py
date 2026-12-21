@@ -51,6 +51,9 @@ for line in sys.stdin:
     # compaction or retries left after `agent_end`.
     if t == "get_state":
         emit({"type": "response", "id": mid, "data": {"sessionFile": sess, "model": model, "thinkingLevel": "medium", "isStreaming": False, "isCompacting": False}})
+    # Optional telemetry: an echo agent has no model context to measure.
+    elif t == "get_session_stats":
+        emit({"type": "response", "id": mid, "success": False, "error": "Unsupported command: get_session_stats"})
     # Optional. Refusing all three of these costs the model picker and nothing
     # else — the phone offers a text field instead of a list.
     elif t == "get_available_models":

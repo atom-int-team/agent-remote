@@ -82,10 +82,19 @@ const MAX_WAIT_SECONDS = 60;
 
 export default function (pi) {
 	if (!CONTROL_URL || !CONTROL_TOKEN) return;
+	let needsTitle = false;
 	pi.on?.("session_start", async () => {
-		try { await call("session_hello", { version: WORKFLOW_VERSION }, undefined, 10_000); } catch { /* A legacy hub may not support handshakes yet. */ }
+		needsTitle = false;
+		try {
+			const hello = await call("session_hello", { version: WORKFLOW_VERSION }, undefined, 10_000);
+			needsTitle = hello.needsTitle === true;
+		} catch { /* A legacy hub may not support handshakes yet. */ }
 	});
 	pi.on?.("before_agent_start", async event => {
+		if (needsTitle) {
+			event = { ...event, systemPrompt: event.systemPrompt + "\n\nSession naming: once you understand the user's task, call session_set_title once with a specific 4–8 word title (at most 60 characters), in the user's language. Preserve distinguishing project or scientific names. Describe the task, not a claimed result; avoid generic labels like 'Help with code'. Continue the requested work normally. If naming is unavailable, skip it." };
+			needsTitle = false; // Never start a naming-only turn or keep nudging.
+		}
 		const roots = [...new Set([homedir(), process.cwd(), (() => { try { return realpathSync(homedir()); } catch { return homedir(); } })()])];
 		const envs = roots.flatMap(root => ["miniconda3", "anaconda3", "miniforge3", ".venv"].map(name => join(root, name))).filter(existsSync);
 		return { systemPrompt: `${event.systemPrompt}\n\nVerified runtime: host=${hostname()}; cwd=${process.cwd()}; home=${homedir()}; host alias=${process.env.AGENT_REMOTE_HOST ?? "unknown"}. Environment directories present: ${envs.join(", ") || "none among common locations"}. PATH absence does not prove software is uninstalled. Check the intended interpreter, modules, and these directories before reporting availability. Use bounded probes and report which environment was checked. For delegated tasks, call session_result with outcome, evidence/artifact paths, and remaining work before your final reply. If waiting for an external job, create its watch and end your turn; after wake-up verify outputs and finish the requested deliverable. Do not mark a submission as a completed evaluation.` };
@@ -155,6 +164,18 @@ export default function (pi) {
 	}
 
 	const text = (body, details) => ({ content: [{ type: "text", text: body }], details: details ?? {} });
+
+	pi.registerTool({
+		name: "session_set_title", label: "Name this session",
+		promptSnippet: "Give this session a concise task title once the task is clear",
+		description: "Suggest a specific 4–8 word title, at most 60 characters, in the user's language. Keep distinguishing project names. Only names your own session, once; manual, parent-supplied and existing generated titles are protected. If the title is kept, continue your work without retrying.",
+		parameters: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 60 } }, required: ["title"], additionalProperties: false },
+		async execute(_id, { title }, signal) {
+			const body = await call("session_set_title", { title }, signal, 5_000);
+			needsTitle = false;
+			return text(body.updated ? `Session named: ${body.title}` : `Session title kept: ${body.title}. Continue without retrying.`, body);
+		}
+	});
 
 	pi.registerTool({
 		name: "session_result", label: "Record task outcome",

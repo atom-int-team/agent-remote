@@ -43,7 +43,7 @@ const newest = [
   historyEvent(98, { type: "tool_execution_start", toolCallId: "stale", toolName: "bash", args: { command: "old work" } }),
   { type: "status", sessionId: id, seq: 99, state: "running", detail: "agent started" },
 ];
-const earlier = turn(1, "EARLIER QUESTION", "earlier answer");
+const earlier = turn(1, "EARLIER QUESTION", Array.from({ length: 80 }, (_, i) => `Earlier answer, paragraph ${i}.`).join("\n\n"));
 const session = {
   meta: { sessionId: id, host: "lab", cwd: "/work", title: "Long history" },
   seq: 99,
@@ -175,6 +175,13 @@ await context.addInitScript(() => {
   window.__sockets = [];
   window.__holdHistory = false;
   window.__holdSteps = false;
+  // Browsers can coalesce the opening pin and the user's first scroll. In
+  // that case the transcript receives only the final position, at the top.
+  window.addEventListener("scroll", event => {
+    if (!window.__coalesceOpeningScroll || event.target?.id !== "transcript") return;
+    if (event.target.scrollTop > 0) event.stopImmediatePropagation();
+    else window.__coalesceOpeningScroll = false;
+  }, true);
   window.__stepsReceived = 0;
   window.__release = () => { for (const { socket, data } of held.splice(0)) send.call(socket, data); };
   WebSocket.prototype.send = function (data) {
@@ -272,18 +279,54 @@ check("legacy thinking inside a loaded group displays its text directly", await 
 await page.locator(".group-body .tool-head").click();
 check("the loaded tool step can be opened", await page.getByText("LAZY TOOL OUTPUT").isVisible());
 
+console.log("\nOLDER PAGE DURING JUMP TO LATEST");
+await page.emulateMedia({ reducedMotion: "no-preference" });
+await page.goto(`${base}/#/s/${id}`);
+await page.getByText("LATEST ANSWER", { exact: false }).waitFor();
+await page.evaluate(() => {
+  window.__holdHistory = true;
+  document.getElementById("transcript").scrollTop = 0;
+});
+await page.waitForFunction(() => window.__held.length > 0);
+const pagingJump = await page.evaluate(async () => {
+  const transcript = document.getElementById("transcript");
+  const height = transcript.scrollHeight;
+  const gap = () => transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop;
+  const start = gap();
+  let previous = start;
+  let largestReversal = 0;
+  document.querySelector(".jump-latest").click();
+  const deadline = performance.now() + 2500;
+  while (performance.now() < deadline) {
+    await new Promise(requestAnimationFrame);
+    const now = gap();
+    largestReversal = Math.max(largestReversal, now - previous);
+    previous = now;
+    if (window.__holdHistory && now < start - 4) {
+      window.__holdHistory = false;
+      window.__release();
+    }
+    if (now <= 2 && transcript.scrollHeight > height) break;
+  }
+  return { largestReversal, gap: gap(), added: transcript.scrollHeight - height };
+});
+check("inserting older rows during the jump never moves the viewport back toward them",
+  pagingJump.added > 100 && pagingJump.largestReversal <= 2 && pagingJump.gap <= 2, JSON.stringify(pagingJump));
+
 console.log("\nCODEX HISTORY");
-await page.locator('.rail-item[data-section="codex"]').click();
+await page.locator('#search-chats').click();
 await page.waitForSelector("text=Codex long history");
+await page.evaluate(() => { window.__coalesceOpeningScroll = true; });
 await page.getByText("Codex long history", { exact: true }).click();
 await page.waitForSelector("text=CODEX LATEST ANSWER");
 check("Codex history also opens at its latest answer", await page.getByText("CODEX LATEST ANSWER", { exact: false }).isVisible());
 check("Codex notes and commands share the same activity disclosure", await page.getByRole("button", { name: "Activity · 1 action", exact: true }).isVisible() && (await page.getByText("CODEX LAZY COMMENTARY").count()) === 0 && (await page.getByText("CODEX LAZY TOOL").count()) === 0);
 check("Codex history has no manual Load earlier control", (await page.getByRole("button", { name: /Load earlier Codex history/i }).count()) === 0);
-await page.locator("#transcript").evaluate((element) => {
-  element.scrollTop = 0;
-  element.dispatchEvent(new Event("scroll"));
-});
+const preview = page.locator("#transcript");
+check("the long Codex preview starts at the bottom", await preview.evaluate(el =>
+  el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 2));
+await preview.hover();
+await page.mouse.wheel(0, -await preview.evaluate(el => el.scrollHeight));
 await page.waitForSelector("text=CODEX EARLIER QUESTION");
 check("Codex history prepends an older page on upward scroll", await page.getByText("CODEX EARLIER QUESTION").isVisible());
 await page.getByRole("button", { name: "Activity · 1 action", exact: true }).click();

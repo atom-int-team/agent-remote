@@ -121,14 +121,15 @@ console.log("\nONE LINE, REWRITTEN AS THE TURN MOVES");
   read();
   think(t, "## **Loading trajectory NPZ data**\n\nThe arrays are large; read the header first.");
   read();
-  step(t, "d1", "python tools/load.py", "Reading the header before the body");
+  t.apply({ type: "tool_execution_start", toolCallId: "d1", toolName: "bash", args: { command: "python tools/load.py" } }, clock);
   read();
+  t.apply({ type: "tool_execution_end", toolCallId: "d1", result: {} }, clock);
   think(t, "Computing path-fit metrics");
   read();
 
-  check("the row starts with the only word it has", seen[0] === "Working…", String(seen[0]));
+  check("the row starts with the only word it has", seen[0] === "Thinking", String(seen[0]));
   check("then wears the model's own heading, markdown stripped", seen[1] === "Loading trajectory NPZ data", String(seen[1]));
-  check("a command takes the line while it runs", seen[2] === "Ran command", String(seen[2]));
+  check("a command takes the line while it runs", seen[2] === "Running command", String(seen[2]));
   check("and the thought after it opens a line of its own", seen[3] === "Computing path-fit metrics", String(seen[3]));
   // Two thoughts have gone by and then a command: the pile holds its own row
   // above, and the row in flight is the only one still narrating.
@@ -438,6 +439,22 @@ console.log("\nA STOPPED TURN LEAVES NOTHING RUNNING");
   t.syncActivity(false);
   view.render(t.items, t.busy);
   check("the session going idle leaves it stopped", screen(container).includes("Command stopped"));
+}
+
+// A replacement closes abandoned steps without pretending their tools succeeded.
+{
+  const t = new Transcript();
+  t.apply({ type: "agent_start" }, clock);
+  t.apply({ type: "tool_execution_start", toolCallId: "interrupted", toolName: "bash", args: { command: "long-task" } }, clock);
+  t.apply({ type: "notice", level: "warn", interrupted: true, text: "Agent interrupted — restoring session" }, clock);
+  check("interruption closes abandoned tool spinners", t.items.find(i => i.kind === "tool")?.state === "stopped");
+  t.apply({ type: "wake_message", source: "recovery", text: "[automated recovery] Continue the unfinished request." }, clock);
+  t.apply({ type: "agent_start" }, clock);
+  const container = new El();
+  const view = new TranscriptView(container);
+  view.render(t.items, t.busy);
+  check("reload remains visible while the next turn works", screen(container).includes("Agent interrupted"));
+  check("recovery is not labelled as a watch", screen(container).includes("Automatic continuation") && !screen(container).includes("Resumed by watch"));
 }
 
 console.log(failures ? `\nRESULT: FAIL (${failures})` : "\nRESULT: PASS");

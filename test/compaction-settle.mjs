@@ -222,6 +222,8 @@ try {
 		check("no second compaction was started", !agent.entries().some((e) => e.kind === "second-compaction"));
 		await until(() => !registry.isBusy(id), "idle after the second turn");
 		check("idle again once the agent reports no run", !registry.isBusy(id));
+		const { stages } = registry.timings.recent(1)[0];
+		check("compaction wait is timed separately from opening the agent", stages.hold >= 500 && stages.open < stages.hold, JSON.stringify(stages));
 	}
 
 	console.log("\nPI 0.85: KEEPS THE RUN OPEN UNTIL agent_settled");

@@ -249,7 +249,7 @@ const primed = await primedDense.stepsBetween(denseSummary.from, denseSummary.th
 check("a learned byte cursor never costs the range an entry", JSON.stringify(primed) === JSON.stringify(fromDisk), `${primed.entries.length} vs ${fromDisk.entries.length} entries`);
 // Leaving a range early is the normal case, and the readline iterator closes
 // only the interface: without an explicit destroy the handles pile up.
-const openFds = () => readdirSync("/proc/self/fd").length;
+const openFds = () => readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length;
 const fdsBefore = openFds();
 for (let tap = 0; tap < 200; tap++) await primedDense.stepsBetween(denseSummary.from, denseSummary.from + 3, stepLimits);
 check("a step read that stops early does not leak its file handle", openFds() - fdsBefore <= 2, `${fdsBefore} → ${openFds()} fds`);

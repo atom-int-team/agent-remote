@@ -261,8 +261,9 @@ console.log("\nTHROUGH THE HUB");
   }
 
   const before = readSeen().length;
-  const echo = await registry.prompt(id, "did this land");
+  const echo = await registry.prompt(id, "did this land", { requestId: "delivery-request" });
   check("a prompt through the hub resolves", !!echo, JSON.stringify(echo?.event));
+  check("the persisted user echo carries the browser request ID", echo?.event?.requestId === "delivery-request");
   check("having logged the user's message exactly once",
     (await session.replay(0)).filter((e) => e.type === "event" && e.event?.type === "user_message").length === 1);
   // Resolved AFTER the child had it, not before: the ack is the whole point.

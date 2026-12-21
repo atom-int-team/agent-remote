@@ -1,6 +1,16 @@
-import type { ConnectionState, PiAccountAction, PiAccountsState, PiAuthNotice, ServerMessage, Transport } from "./transport.js";
+import type { ConnectionState, PiAccountAction, PiAccountsState, PiAuthNotice, PiSavedAccount, ServerMessage, Transport } from "./transport.js";
 
+export interface PiAccountContext { provider: string; accountId?: string; models?: Array<{ id: string; name: string; provider: string }>; onSelect: (id: string, model?: string) => void; }
 export class PiAccountsDialog {
+ private mode: "accounts" | "add" | "picker" | "rename" | "remove" | "models" = "accounts";
+ private selected?: PiSavedAccount;
+ private context?: PiAccountContext;
+ private previousFocus?: HTMLElement;
+ private successId?: string;
+ private completedOperation?: string;
+ private view(mode: typeof this.mode): void { this.mode = mode; this.providerKey = ""; this.paint(); }
+ choose(context: PiAccountContext): void { this.context = context; this.open(context); this.view("picker"); }
+
 	private dialog?: HTMLDialogElement;
 	private online = false;
 	private state?: PiAccountsState;
@@ -22,20 +32,27 @@ export class PiAccountsDialog {
 	receive(message: ServerMessage): boolean {
 		if (message.type === "pi_accounts") {
 			this.state = message.state;
+            const completed = message.state.operation;
+            if (completed && !completed.running && completed.id !== this.completedOperation) {
+                this.completedOperation = completed.id;
+                if (completed.accountId && completed.message.startsWith("Account saved.")) this.successId = completed.accountId;
+            }
 			this.error = "";
 			this.paint();
 			this.onChange();
 			return true;
 		}
 		if (message.type === "error" && message.requestId?.startsWith("pi-accounts-")) {
-			this.error = message.message;
+			if (!this.dialog?.open) this.open(this.context);
+            this.error = message.message;
 			this.paint();
 			return true;
 		}
 		return false;
 	}
 
-	open(): void {
+	open(context?: PiAccountContext): void {
+        this.context = context; this.mode = "accounts"; this.previousFocus = document.activeElement as HTMLElement;
 		if (this.dialog?.open) return;
 		const dialog = document.createElement("dialog");
 		this.dialog = dialog;
@@ -44,7 +61,7 @@ export class PiAccountsDialog {
 		this.promptId = undefined;
 		dialog.className = "pi-accounts-dialog";
 		dialog.setAttribute("aria-labelledby", "pi-accounts-title");
-		dialog.innerHTML = `<header><h2 id="pi-accounts-title">Pi accounts</h2><button type="button" class="icon" data-close aria-label="Close Pi accounts">×</button></header>
+		dialog.innerHTML = `<header><h2 id="pi-accounts-title">Pi accounts</h2><button type="button" class="pi-text-button" data-add>Add account</button><button type="button" class="icon" data-close aria-label="Close Pi accounts">×</button></header>
 			<p data-status role="status"></p><p data-error role="alert" hidden></p>
 			<section class="pi-operation" data-operation hidden aria-live="polite">
 				<div class="pi-operation-heading"><strong data-operation-provider></strong><span data-progress></span></div>
@@ -63,7 +80,9 @@ export class PiAccountsDialog {
 			this.clearInput();
 			dialog.remove();
 			this.dialog = undefined;
+            this.previousFocus?.focus();
 		});
+		dialog.querySelector("[data-add]")!.addEventListener("click", () => this.view("add"));
 		dialog.querySelector("[data-refresh]")!.addEventListener("click", () => this.transport.sendEphemeral({ type: "pi_accounts" }));
 		dialog.querySelector("[data-cancel]")!.addEventListener("click", () => {
 			if (this.state?.operation) this.act({ action: "cancel", id: this.state.operation.id });
@@ -98,7 +117,7 @@ export class PiAccountsDialog {
 		const operation = state?.operation;
 		this.element("[data-status]").textContent = !this.online ? "Reconnecting… Login replies are never queued."
 			: !state ? "Loading accounts…" : !state.available ? state.unavailableReason ?? "Pi was not available when this hub started. If it was just installed, restart your hub."
-			: `Pi ${state.version ?? ""} runs on this hub. Sign-ins are saved for your account on this machine.`;
+			: operation && !operation.running && !this.successId && this.mode !== "picker" && this.mode !== "models" ? operation.message : "Save accounts once, then choose which account each chat uses.";
 		const error = this.error || state?.error || "";
 		this.element("[data-error]").textContent = error;
 		this.element("[data-error]").hidden = !error;
@@ -106,41 +125,17 @@ export class PiAccountsDialog {
 		// A sign-in in progress is the only thing to look at; the list comes back when it ends.
 		const list = this.element("[data-providers]");
 		list.hidden = Boolean(operation?.running);
-		const providerKey = JSON.stringify(state?.providers);
-		if (providerKey !== this.providerKey) {
-			this.providerKey = providerKey;
-			list.replaceChildren();
-			for (const provider of state?.providers ?? []) {
-				const row = document.createElement("div"); row.className = "pi-provider";
-				const label = document.createElement("div");
-				const name = document.createElement("strong"); name.textContent = provider.name;
-				const status = document.createElement("small");
-				status.className = provider.credential ? "pi-provider-status is-signed-in" : "pi-provider-status";
-				status.textContent = provider.credential === "oauth" ? "Signed in" : provider.credential === "api_key" ? "API key saved" : "Not signed in";
-				label.append(name, status);
-				const actions = document.createElement("div"); actions.className = "pi-account-actions";
-				for (const method of provider.methods) {
-					const button = document.createElement("button"); button.type = "button";
-					button.textContent = method.label;
-					button.addEventListener("click", () => {
-						if (provider.credential && !confirm(`Replace the saved ${provider.name} credential?`)) return;
-						this.act({ action: "login", provider: provider.id, method: method.id });
-					});
-					actions.append(button);
-				}
-				if (provider.credential) {
-					const button = document.createElement("button"); button.type = "button"; button.className = "pi-text-button"; button.textContent = "Sign out";
-					button.addEventListener("click", () => {
-						if (confirm(`Remove your saved ${provider.name} credential? Close running Pi chats to end their access. Environment API keys are managed separately.`)) this.act({ action: "logout", provider: provider.id });
-					});
-					actions.append(button);
-				}
-				row.append(label, actions); list.append(row);
-			}
-		}
+        const providerKey = JSON.stringify([state?.providers, state?.accounts, state?.defaults, this.mode, this.successId, this.context?.accountId]);
+        if (providerKey !== this.providerKey) {
+            this.providerKey = providerKey;
+            list.replaceChildren();
+            this.renderAccounts(list);
+        }
+        this.element<HTMLButtonElement>("[data-add]").hidden = Boolean(operation?.running) || this.mode === "add";
+
 		for (const button of this.dialog.querySelectorAll<HTMLButtonElement>("[data-providers] button")) button.disabled = !this.online || Boolean(operation?.running);
 
-		this.element("[data-operation]").hidden = !operation;
+		this.element("[data-operation]").hidden = !operation?.running;
 		this.element("[data-operation-provider]").textContent = state?.providers.find(p => p.id === operation?.provider)?.name ?? "";
 		this.element("[data-progress]").textContent = operation?.message ?? "";
 		const noticeKey = JSON.stringify(operation?.notices ?? []);
@@ -188,6 +183,120 @@ export class PiAccountsDialog {
 		this.element<HTMLButtonElement>("[data-refresh]").disabled = !this.online;
 		this.element("footer").hidden = Boolean(operation?.running);
 	}
+ private button(label: string, action: () => void, primary = false): HTMLButtonElement {
+  const button = document.createElement("button"); button.type = "button"; button.textContent = label;
+  if (primary) button.className = "primary";
+  button.disabled = !this.online; button.addEventListener("click", action); return button;
+ }
+ private renderAccounts(list: HTMLElement): void {
+  const state = this.state;
+  if (!state?.available) return;
+  if (!state.capabilities?.savedAccounts) { list.append(this.text("This hub needs an update to support saved accounts.")); return; }
+  const back = () => this.view(this.context ? "picker" : "accounts");
+  if (this.mode === "models" && this.selected && this.context) {
+   const account = this.selected;
+   list.append(this.button("Back", back), this.text(`Choose a model for ${account.label}. The account and model will change together after the current response finishes.`));
+   const models = this.context.models?.filter(m => m.provider === account.provider) ?? [];
+   for (const model of models) list.append(this.button(model.name, () => { this.context?.onSelect(account.id, model.id); this.dialog?.close(); }));
+   if (!models.length) list.append(this.text("No models are loaded for this provider. Close this dialog and refresh the model list, then try again."));
+   return;
+  }
+  if (this.mode === "add") {
+   list.append(this.button("Back", back), this.text("Choose a provider, then sign in or save an API key. Your other accounts will stay connected."));
+   for (const provider of state.providers.filter(p => !this.context || this.context.models || p.id === this.context.provider)) {
+    if (!provider.methods.length) continue;
+    const row = document.createElement("div"); row.className = "pi-provider";
+    const name = document.createElement("strong"); name.textContent = provider.name; row.append(name);
+    const actions = document.createElement("div"); actions.className = "pi-account-actions";
+    for (const method of provider.methods) actions.append(this.button(method.label, () => {
+     this.successId = undefined; this.mode = "accounts";
+     this.act({ action: "add", provider: provider.id, method: method.id });
+    }));
+    row.append(actions); list.append(row);
+   }
+   return;
+  }
+  if ((this.mode === "rename" || this.mode === "remove") && this.selected) {
+   const account = this.selected;
+   list.append(this.button("Back", back));
+   if (this.mode === "rename") {
+    const form = document.createElement("form"), label = document.createElement("label"), input = document.createElement("input");
+    label.textContent = "Account name"; input.value = account.label; input.required = true; input.maxLength = 80; label.append(input);
+    const save = document.createElement("button"); save.type = "submit"; save.className = "primary"; save.textContent = "Save name";
+    form.append(label, save); form.addEventListener("submit", e => { e.preventDefault(); this.act({ action: "rename", accountId: account.id, label: input.value }); back(); });
+    list.append(form); setTimeout(() => input.focus(), 0);
+   } else {
+    list.append(this.text(`Remove ${account.label}? Its saved sign-in will be deleted from this hub. Your conversations will remain in history.`));
+    if (account.inUse?.length) {
+     list.append(this.text("Switch or archive these chats first:"));
+     for (const chat of account.inUse) {
+      const link = document.createElement("a"); link.textContent = chat.title;
+      link.href = `#/s/${encodeURIComponent(chat.sessionId)}`; link.addEventListener("click", () => this.dialog?.close()); list.append(link, document.createElement("br"));
+     }
+    } else list.append(this.button("Remove account", () => { this.act({ action: "remove", accountId: account.id }); this.successId = undefined; back(); }, true));
+   }
+   return;
+  }
+  const success = state.accounts?.find(a => a.id === this.successId);
+  if (success) {
+   const panel = document.createElement("section"); panel.className = "pi-saved-success";
+   panel.append(this.text(`${success.label} is saved.`), this.button("Name this account", () => { this.selected = success; this.view("rename"); }));
+   if (this.context && success.provider === this.context.provider) panel.append(this.button("Use in this chat", () => this.use(success.id), true));
+   if (state.defaults?.[success.provider] !== success.id) panel.append(this.button("Make default for new chats", () => { this.act({ action: "default", accountId: success.id }); this.successId = undefined; }));
+   panel.append(this.button("Done", () => { this.successId = undefined; this.providerKey = ""; this.paint(); })); list.append(panel);
+  }
+  if (this.mode === "picker") {
+   list.append(this.text("Choose an account for this chat. Other chats and your defaults will stay the same."));
+   list.append(this.button("Manage accounts", () => this.view("accounts")));
+  }
+  let count = 0;
+  for (const provider of state.providers) {
+   if (this.mode === "picker" && !this.context?.models && this.context?.provider !== provider.id) continue;
+   const accounts = state.accounts?.filter(a => a.provider === provider.id) ?? [];
+   if (!accounts.length) continue;
+   count += accounts.length;
+   const heading = document.createElement("h3"); heading.textContent = provider.name; list.append(heading);
+   for (const account of accounts) {
+    const row = document.createElement("div"); row.className = "pi-provider pi-saved-account";
+    const copy = document.createElement("div"); copy.className = "pi-account-copy";
+    const name = document.createElement("strong"); name.textContent = account.label; copy.append(name);
+    if (account.identity) { const identity = document.createElement("small"); identity.textContent = account.identity; copy.append(identity); }
+    const status = document.createElement("small"); status.className = "pi-provider-status";
+    status.textContent = account.status === "needs_signin" ? "Needs sign-in" : account.status === "connection_error" ? "Connection problem — try again" : account.method === "api_key" ? "Saved API key" : "Connected";
+    if (account.status !== "needs_signin" && account.status !== "connection_error") status.classList.add("is-signed-in");
+    copy.append(status);
+    if (provider.id === "anthropic" && account.method === "oauth") { const billing = document.createElement("small"); billing.textContent = "Third-party usage may use separately billed usage credits."; copy.append(billing); }
+    if (state.defaults?.[provider.id] === account.id) { const badge = document.createElement("small"); badge.textContent = "Default for new chats"; badge.className = "pi-default-badge"; copy.append(badge); }
+    row.append(copy);
+    const actions = document.createElement("div"); actions.className = "pi-account-actions";
+    if (this.mode === "picker") {
+     const current = this.context?.accountId === account.id;
+     const choose = this.button(current ? "Selected" : account.status === "needs_signin" ? "Sign in again…" : "Use account", () => account.status === "needs_signin" ? this.act({ action: "reconnect", accountId: account.id }) : this.use(account.id), !current);
+     choose.disabled ||= current; actions.append(choose);
+    } else {
+     const menu = document.createElement("details"); menu.className = "pi-account-menu";
+     const summary = document.createElement("summary"); summary.textContent = "•••"; summary.setAttribute("aria-label", `Manage ${account.label}`); menu.append(summary);
+     menu.append(this.button("Rename", () => { this.selected = account; this.view("rename"); }));
+     if (state.defaults?.[provider.id] !== account.id) menu.append(this.button("Make default for new chats", () => { this.successId = undefined; this.act({ action: "default", accountId: account.id }); }));
+     menu.append(this.button("Sign in again…", () => { this.successId = undefined; this.act({ action: "reconnect", accountId: account.id }); }));
+     menu.append(this.button("Remove", () => { this.selected = account; this.view("remove"); })); actions.append(menu);
+    }
+    row.append(actions); list.append(row);
+   }
+  }
+  if (this.context && state.externalProviders?.includes(this.context.provider)) {
+   list.append(this.text("Externally managed credentials are also available on this hub."), this.button("Use externally managed account", () => this.use(`external:${this.context!.provider}`)));
+  }
+  if (!count) list.append(this.text("No saved accounts yet. Add an account to get started."));
+ }
+ private use(id: string): void {
+  const account = this.state?.accounts?.find(a => a.id === id);
+  if (account && this.context?.models && account.provider !== this.context.provider) {
+   this.selected = account; this.view("models"); return;
+  }
+  this.context?.onSelect(id); this.dialog?.close();
+ }
+
 	private renderNotices(notices: PiAuthNotice[]): void {
 		const box = this.element("[data-notices]");
 		box.replaceChildren();

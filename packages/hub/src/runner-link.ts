@@ -9,12 +9,42 @@
  */
 
 import { type Socket, connect } from "node:net";
-import type { HostRunner, StatusReporter } from "./hosts/host.js";
+import type { HostRunner, RunnerHandle, StatusReporter } from "./hosts/host.js";
 import { JsonlSplitter, serializeJsonLine } from "./jsonl.js";
-import type { RunnerCommand, RunnerMessage } from "./protocol.js";
+import type { RunnerCommand, RunnerMessage, RunnerSessionInfo } from "./protocol.js";
 import { sleep } from "./ssh.js";
 
-const BACKOFF_MS = [1000, 2000, 5000, 10_000, 20_000, 30_000];
+/**
+ * Delays between background rebuild attempts.
+ *
+ * The first minute is unchanged: a tunnel blip or a briefly busy login node is
+ * over by then. Past it, a failure is usually one that only a person fixes — a
+ * full home quota, a broken key, a refused submission — and it used to be
+ * retried every 30 s for as long as the host was in use: 66 sbatch calls in
+ * 34 minutes on a cluster, all failing the same way. Retrying does recover on its
+ * own once the cause is cleared, so the loop slows down rather than stopping.
+ * A prompt never waits on this: it starts its own connection attempt.
+ */
+const BACKOFF_MS = [1000, 2000, 5000, 10_000, 20_000, 30_000, 60_000, 120_000, 300_000];
+
+/** How long to wait before background rebuild attempt `attempt` (0-based). */
+export function reconnectDelay(attempt: number): number {
+	return BACKOFF_MS[Math.min(Math.max(0, attempt), BACKOFF_MS.length - 1)]!;
+}
+
+const DETAIL_MAX = 200;
+
+/**
+ * A failed rebuild as one short status line for the phone.
+ *
+ * The first line only: a runner that never published its endpoint fails with
+ * its whole job log attached, which belongs in the hub log, not in a status.
+ */
+export function rebuildFailureDetail(message: string): string {
+	const first = message.split("\n", 1)[0]!.trim() || "the rebuild failed";
+	const short = first.length > DETAIL_MAX ? `${first.slice(0, DETAIL_MAX - 1)}…` : first;
+	return `${short} — retrying`;
+}
 
 export interface RunnerLinkDeps {
 	heartbeatSeconds: number;
@@ -70,6 +100,8 @@ export class RunnerLink {
 	expiresAt: number | null = null;
 	allocationState: "active" | "unknown" | "released" = "unknown";
 	lastSeenAt = 0;
+	/** Sessions the runner said it holds, in its handshake hello and each pong since. */
+	private runnerSessions = new Set<string>();
 
 	constructor(
 		readonly host: HostRunner,
@@ -80,8 +112,18 @@ export class RunnerLink {
 		return !!this.socket && !this.socket.destroyed;
 	}
 
+	/**
+	 * Whether the connected runner reported holding this session, alive or not.
+	 *
+	 * A runner forgets a session once it is closed, and a fresh one never had
+	 * it, so a `close` for anything else can only come back "no such session".
+	 */
+	holds(sessionId: string): boolean {
+		return this.connected && this.runnerSessions.has(sessionId);
+	}
+
 	/** Connect if needed. Concurrent callers share one attempt. */
-	async ensure(report: StatusReporter): Promise<void> {
+	async ensure(report: StatusReporter, opts?: { probeOnly?: boolean }): Promise<void> {
 		if (this.closed) throw new Error("runner link is closed");
 		// The old allocation remains usable while its replacement is queued.
 		if (this.connected) return;
@@ -91,21 +133,38 @@ export class RunnerLink {
 		// after ours and close the tunnel this call had just opened.
 		if (this.dormancy) await this.dormancy;
 		if (this.connected) return;
-		if (this.connecting) return this.connecting;
-		this.connecting = this.doConnect(report).finally(() => {
+		if (this.connecting) {
+            try { return await this.connecting; }
+            catch (error) {
+                // A background probe cannot consume an explicit start request.
+                if (!opts?.probeOnly && (error as {code?:string}).code === "allocation_absent") return this.ensure(report, opts);
+                throw error;
+            }
+        }
+		this.connecting = this.doConnect(report, opts).finally(() => {
 			this.connecting = undefined;
 		});
 		return this.connecting;
 	}
 
-	private async doConnect(report: StatusReporter): Promise<void> {
-		const handle = await this.host.ensure(report);
+	private async doConnect(report: StatusReporter, opts?: { probeOnly?: boolean }): Promise<void> {
+		const handle = await this.host.ensure(report, opts);
 		if (this.closed) { await this.host.disconnect(); throw new Error("runner link is closed"); }
 		const endpoint = handle.socketPath ?? handle.localPort;
 		this.deps.log(`[link:${this.host.config.name}] connecting to ${handle.socketPath ? "private socket" : `127.0.0.1:${handle.localPort}`}`);
 		const socket = await openSocketWithRetry(endpoint);
+		let held: RunnerSessionInfo[];
+		try {
+			held = await waitForRunnerHello(socket, handle.jobId, handle.expectedIdentity);
+		} catch (err) {
+			socket.destroy();
+			await this.host.disconnect();
+			throw err;
+		}
 		if (this.closed) { socket.destroy(); await this.host.disconnect(); throw new Error("runner link is closed"); }
 		this.socket = socket;
+		// Known before ensure() resolves, so onReconnect can rely on it.
+		this.runnerSessions = sessionIds(held);
 		this.splitter = new JsonlSplitter();
 		this.dormant = false;
 		this.attempt = 0;
@@ -132,6 +191,7 @@ export class RunnerLink {
 					this.jobId = msg.jobId;
 					this.node = msg.node;
 					this.expiresAt = msg.expiresAt;
+					if (Array.isArray(msg.sessions)) this.runnerSessions = sessionIds(msg.sessions);
 					this.allocationState = "active";
 					this.deps.onStatusChange?.();
 				} else if (msg.type === "shutting_down" || msg.type === "goodbye") {
@@ -165,7 +225,7 @@ export class RunnerLink {
 		socket.on("error", (err) => drop(err.message));
 		socket.on("close", () => drop("connection closed"));
 
-		this.send({ type: "hello" });
+		socket.resume();
 		this.startHeartbeat();
 		this.deps.onLinkState(true, handle.node ? `connected to ${handle.node}` : "connected");
 	}
@@ -178,15 +238,18 @@ export class RunnerLink {
 	}
 
 	private async reconnectLoop(): Promise<void> {
+		// The last failure shown on the phone. Each distinct reason is shown once;
+		// a repeat changes nothing and is not re-sent.
+		let reported: string | undefined;
 		while (!this.closed && !this.connected) {
-			const delay = BACKOFF_MS[Math.min(this.attempt, BACKOFF_MS.length - 1)] ?? 30_000;
+			const delay = reconnectDelay(this.attempt);
 			this.attempt++;
 			this.deps.log(`[link:${this.host.config.name}] reconnecting in ${delay}ms (attempt ${this.attempt})`);
 			await sleep(delay);
 			if (this.closed) return;
 			// A user prompt may already have rebuilt the link during backoff.
 			if (this.connected) { await this.deps.onReconnect(); return; }
-			// The backoff tops out at 30 s and never gives up, so a host whose link
+			// The backoff tops out at 5 min and never gives up, so a host whose link
 			// went down while someone was working can still go quiet later. Re-ask
 			// each round rather than only at the drop, or a rebuild that keeps
 			// failing outlives everyone's interest in it.
@@ -196,15 +259,28 @@ export class RunnerLink {
 			}
 			try {
 				// A dead tunnel must be torn down before ensure() will rebuild it.
+				// Nobody asked for this connection, so it may rejoin an allocation
+				// but never request one.
 				await this.host.disconnect();
-				await this.ensure(() => {});
+				await this.ensure(() => {}, { probeOnly: true });
 				if (this.connected) {
 					this.deps.log(`[link:${this.host.config.name}] reconnected`);
 					await this.deps.onReconnect();
 					return;
 				}
 			} catch (err) {
-				this.deps.log(`[link:${this.host.config.name}] reconnect failed: ${(err as Error).message}`);
+				const error = err as Error & { code?: string };
+				this.deps.log(`[link:${this.host.config.name}] reconnect failed: ${error.message}`);
+				// Say why on the phone, not only in the hub log: the sessions sat on
+				// "reconnecting — connection closed" for half an hour while every
+				// attempt failed on a full disk quota. An absent allocation is not
+				// news to repeat — the next round's shouldRebuild() turns it into
+				// dormancy with its own message.
+				const detail = rebuildFailureDetail(error.message);
+				if (error.code !== "allocation_absent" && detail !== reported && !this.closed && !this.connected) {
+					reported = detail;
+					this.deps.onLinkState(false, detail);
+				}
 			}
 		}
 	}
@@ -360,5 +436,76 @@ function openSocket(port: number | string): Promise<Socket> {
 			socket.setTimeout(0);
 			resolve(socket);
 		});
+	});
+}
+
+function shortHost(value: unknown): string | undefined {
+	return typeof value === "string" && value ? value.split(".")[0] : undefined;
+}
+
+function sessionIds(sessions: RunnerSessionInfo[]): Set<string> {
+	return new Set(sessions.map((s) => s?.sessionId).filter((id): id is string => typeof id === "string"));
+}
+
+/**
+ * A listening SSH port does not prove that its far end is our runner.
+ * Resolves with the sessions the runner says it holds.
+ */
+function waitForRunnerHello(socket: Socket, jobId?: string, expected?:RunnerHandle["expectedIdentity"]): Promise<RunnerSessionInfo[]> {
+	return new Promise((resolve, reject) => {
+		const splitter = new JsonlSplitter();
+		const chunks: Buffer[] = [];
+		let held: RunnerSessionInfo[] = [];
+		const timer = setTimeout(() => finish(new Error("runner handshake timed out after 10s; check the SSH relay")), 10_000);
+		const onError = (err: Error) => finish(err);
+		const onClose = () => finish(new Error("runner connection closed before hello"));
+		const finish = (err?: Error) => {
+			clearTimeout(timer);
+			socket.off("data", onData);
+			socket.off("error", onError);
+			socket.off("close", onClose);
+			if (err) { socket.destroy(); reject(err); return; }
+			// Replay the hello and any coalesced events through normal routing.
+			// Pause until doConnect has installed its listeners.
+			socket.pause();
+			socket.unshift(Buffer.concat(chunks));
+			resolve(held);
+		};
+		const onData = (chunk: Buffer) => {
+			// Use normal runner framing limits: a live tool result can exceed 1 MiB.
+			// The handshake deadline still bounds how long we wait for hello.
+			chunks.push(chunk);
+			for (const line of splitter.push(chunk)) {
+				if (!line) continue;
+				let msg: RunnerMessage;
+				try { msg = JSON.parse(line) as RunnerMessage; }
+				catch { finish(new Error("invalid runner handshake")); return; }
+				// A busy runner broadcasts to every connection; output can precede
+				// the reply to our hello. Keep it for replay without treating it as readiness.
+				if (msg && typeof msg.type === "string" && msg.type !== "hello") continue;
+				if (!msg || msg.type !== "hello" || !Number.isInteger(msg.protocol) || msg.protocol < 1
+					|| typeof msg.jobId !== "string" || typeof msg.node !== "string" || !Array.isArray(msg.sessions)) {
+					finish(new Error("expected runner hello on the SSH relay")); return;
+				}
+				if (jobId && msg.jobId !== jobId) {
+					finish(new Error(`runner handshake job mismatch: expected ${jobId}, received ${msg.jobId}`)); return;
+				}
+                if(expected) {
+                    const identity=msg as unknown as Record<string,unknown>;
+                    for(const [key,value] of Object.entries(expected)) {
+                        // runner.py reports gethostname(), which can be fully
+                        // qualified; mcodex names nodes by their short name.
+                        const same=key==="node" ? shortHost(identity[key])===shortHost(value) : identity[key]===value;
+                        if(!same) {finish(new Error(`runner handshake ${key} mismatch`));return;}
+                    }
+                }
+				held = msg.sessions;
+				finish(); return;
+			}
+		};
+		socket.on("data", onData);
+		socket.once("error", onError);
+		socket.once("close", onClose);
+		socket.write(serializeJsonLine({ type: "hello" }));
 	});
 }

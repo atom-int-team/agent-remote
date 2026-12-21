@@ -102,6 +102,8 @@ function fakeRunner(state) {
       state.ensures++;
       const server = createServer((sock) => {
         state.serverSocket = sock;
+        sock.on("data", () => sock.write(JSON.stringify({ type: "hello", protocol: 2,
+          jobId: `job${state.ensures}`, node: "cnode21", expiresAt: null, sessions: [] }) + "\n"));
         sock.on("error", () => {});
       });
       await new Promise((res) => server.listen(0, "127.0.0.1", res));

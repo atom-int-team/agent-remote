@@ -77,27 +77,43 @@ session logs and is not sent to an LLM.
 
 ### Pi accounts
 
-Pi account setup uses authenticated, ephemeral WebSocket messages:
-`pi_accounts` requests provider metadata and the current login prompt;
-`pi_account_action` carries `login`, `input`, `cancel` or `logout`. Input names
-both the operation and prompt ID and is accepted once. The server pushes
-`pi_accounts` snapshots only to authenticated clients of that user's hub.
-Credentials and submitted input never appear in those snapshots or session
-logs. The pinned SDK bridge writes credentials to that Unix user's Pi store.
+Pi account setup uses authenticated, ephemeral WebSocket messages. A
+`pi_accounts` snapshot advertises `capabilities.savedAccounts`, providers,
+saved-account metadata, per-provider defaults, supported host/agent pairs, and
+the current login operation. Secrets and submitted login input never appear in
+snapshots, browser storage, or session logs.
 
-A snapshot also says whether Pi can answer at all. `ready` is true when Pi has at
-least one usable model — counting saved logins, provider keys in the environment
-and `models.json` — and absent while unknown; `hosts` names the host/agent pairs
-that run this Pi with the user's own credentials. The hub sends a snapshot right
-after `authed`, and refuses `create` on one of those pairs while Pi is not ready,
-with an `error` that points at Settings → Pi accounts. See
-[Pi for everyone](multi-user.md#pi-for-everyone).
+`pi_account_action` accepts `add {provider, method}`, `reconnect {accountId}`,
+`rename {accountId, label}`, `default {accountId}`, `remove {accountId}`, and
+operation-scoped `input` / `cancel`. Old provider-only `login` and `logout`
+actions are refused with an app-refresh message, without changing credentials.
+Login writes to a staging store and only commits after successful completion.
+
+`create` accepts optional `piAccountId`. Session summaries persist `piAccounts`
+(provider-to-account IDs), `piAccountSwitch`, and `piAccountError`. Defaults are
+resolved at creation; managed delegated sessions inherit their parent's
+bindings. Changing a default does not change existing sessions.
+
+`pi_account_select {requestId, sessionId, accountId, model?}` checks the account
+and model before scheduling a switch. Busy sessions keep the request pending
+until idle. `pi_account_cancel {requestId, sessionId}` cancels a pending switch
+or acknowledges a failed switch to keep the current account. An applying switch
+cannot be cancelled. The hub closes only the affected Pi child, waits for its
+exit, and resumes its saved conversation with the new credential routing.
+Failure restores the previous binding and preserves history. Prompts wait while
+a switch is pending/applying; a failed switch requires explicit acknowledgement.
+
+Account IDs route Pi's SDK credential operations to canonical account stores.
+The runtime shares existing settings, resources, and session history. The hub
+never copies credentials into a process environment or runner command. A saved
+account is not allowed to fall back silently to another login. Environment
+credentials are separately labelled as externally managed.
 
 ### client → hub
 
 ```jsonc
 {"type": "auth",   "token": "..."}
-{"type": "list"}
+{"type": "list", "rosterPatches": true} // optional, enables incremental roster pushes
 {"type": "create", "host": "lab", "cwd": "~/calc/foo", "agent": "codex"} // cwd/agent optional
 {"type": "codex_history_list", "requestId": "h1", "host": "lab", "limit": 5, "cursor": "…"}
 {"type": "codex_history_read", "requestId": "h2", "host": "lab", "threadId": "…",
@@ -134,6 +150,7 @@ with an `error` that points at Settings → Pi accounts. See
                    "hostAgents": {"lab": ["codex", "pi"]},
                    "defaultAgents": {"lab": "pi"}, "version": "0.1.0"}
 {"type": "sessions", "sessions": [SessionSummary]}
+{"type": "sessions_patch", "rows": [SessionSummary, [0, 3], [4, 12]]}
 {"type": "created",  "sessionId": "...", "host": "lab", "cwd": "/home/u/calc", "agent": "codex"}
 {"type": "codex_history_page", "requestId": "h1", "host": "lab", "threads": [CodexThread],
                                 "nextCursor": "…", "hasMore": true}
@@ -166,6 +183,14 @@ with an `error` that points at Settings → Pi accounts. See
 {"type": "error",    "message": "...", "sessionId": "...", "requestId": "h1"}
 {"type": "pong"}
 ```
+
+A `list` reply always sends the full ordered roster. A client that sets
+`rosterPatches: true` may then receive `sessions_patch` on that connection.
+Read its rows in order. A summary supplies one complete row, and a pair
+`[start, count]` copies consecutive rows at zero-based positions in the last
+roster. The result replaces the previous roster, so omitted rows disappear.
+Every full `sessions` frame establishes a fresh base, including replies to
+session management actions. Clients that omit the option receive full rosters.
 
 `hostAgents` enumerates configured agent names per host, and `defaultAgents`
 names each host's default for new sessions. These additive fields let clients
@@ -368,9 +393,13 @@ An agent emits no event for a prompt the hub itself sent, so a replayed
 transcript would be answers with no questions. The hub logs one:
 
 ```jsonc
-{"type": "user_message", "text": "…"}
+{"type": "user_message", "text": "…", "requestId": "optional-client-request-id"}
 {"type": "wake_message", "text": "[automated wake-up from watch w_7f2a, not the user] …"}
 ```
+
+Browser prompt echoes include the original `requestId` when supplied. Clients
+use it to reconcile optimistic messages, including identical concurrent prompts;
+older logs and prompts from other sources may omit it.
 
 The hub also raises `notice` for facts about a message that the agent is in no
 position to report — that it was queued behind a turn, or that it never arrived
@@ -568,8 +597,21 @@ pi --mode rpc [--model <model>] [--session <file>]
   and a session's cwd is fixed at creation for its whole life.
 - **`--session <file>` must rehydrate a prior conversation.** The hub learns the
   path from `get_state` and passes it back when a new allocation spawns a
-  replacement child. This is the entire walltime-handover story: an agent that
-  cannot resume from a file turns a renewal from invisible into amnesiac.
+  replacement child. Restoring history does not itself resume an interrupted
+  turn. The hub persists a recovery record before allocation replacement and
+  on loss of an active agent connection. After replay and a fresh `get_state`,
+  a surviving process is left alone; a replacement must confirm the saved
+  session path before the hub sends an explicitly marked recovery prompt.
+  The prompt asks it to inspect existing results and jobs before repeating
+  actions with uncertain outcomes. Recovery is cancelled by Stop, Archive,
+  completion, or a newer instruction; the newer instruction receives the
+  interruption context. Pending recovery survives a hub restart. An ambiguous
+  send is not retried into the same process: the transcript reports the failure
+  and tells the user how to continue.
+  Persistent `notice` events describe the interruption and confirmed
+  `agent_start`; `notice.interrupted: true` closes abandoned client activity
+  indicators. The continuation is echoed as `wake_message` with
+  `source: "recovery"`, separate from user messages and watch wake-ups.
 - **`--model` is not required to be spelled that way.** An agent taking its
   model as `-m`, as a subcommand argument, or not at all, says so in its
   declaration. What the hub requires is only that the model it resolved reaches
@@ -581,7 +623,7 @@ pi --mode rpc [--model <model>] [--session <file>]
   agent that reads the proxy variable natively deletes
   `cluster/llm-proxy-extension.js` outright.
 
-### 3.2 What the hub sends — three required commands, three optional
+### 3.2 What the hub sends — required commands and optional model/context commands
 
 | Command | Shape | When |
 | --- | --- | --- |
@@ -604,7 +646,12 @@ picker and nothing else: the hub reports what came back, the client offers a tex
 field in place of a list, and the model is still set at spawn.
 `cluster/codex-rpc-shim.py` answers `get_available_models` using native Codex
 app-server `model/list` discovery. The optional `refresh: true` bypasses the
-five-minute catalog cache. `data.catalog` carries `source`, `fetchedAt` (epoch
+five-minute catalog cache. When a listed model omits its context window, the
+helper reads that model's default `context_window` from the catalog under the
+`codexHome` reported by the running app-server. This follows cluster wrappers
+that select a separate home on each compute node. A Pi-family catalog refresh
+that changes the active window signals the hub to refresh the context ring.
+`data.catalog` carries `source`, `fetchedAt` (epoch
 milliseconds), `stale`, and an optional failure `detail`. Models may advertise
 `reasoningLevels`, `defaultReasoning`, and `reasoningDescriptions`. The shim's
 `get_state` advertises `atomicModelSelection: true`; `set_model` then accepts
@@ -623,6 +670,13 @@ the native prompt acknowledgement. Both are consumed as bookkeeping and never
 become conversation turns. A missing extension falls back to the native model
 registry without sending a slash command.
 
+A browser `models` read may receive multiple replies with the same `requestId`.
+Replies with `refreshing: true` are usable snapshots while discovery continues;
+the final reply omits that flag. The hub publishes cached metadata immediately
+and fetches the catalog and current selection concurrently. Mutation replies
+remain final acknowledgements. The client retains per-session snapshots and
+reuses an in-flight lookup when either picker is opened again.
+
 Browser `models`, `set_model`, and `set_reasoning` requests accept `requestId`,
 echoed in success and error responses. Stale list replies cannot acknowledge a
 pending selection. Browser `set_reasoning` accepts `"default"` to select the
@@ -639,9 +693,64 @@ would silently move the conversation back to the default model — see
 the order they resolve in. A reasoning choice extends the same pin to
 `provider/id:level`, so it survives that handover too.
 
-Earlier revisions of this file also listed `get_messages` and
-`get_session_stats`. The hub has never sent them; the transcript is reconstructed
-from the event stream and the session log, not by asking the agent.
+**Optional context telemetry.** The hub sends `get_session_stats` on attachment,
+after completed messages/tools and turns, after compaction, and after model
+selection. Requests are debounced by 250 ms, with at most one in flight per
+session. They have a five-second timeout and never create a conversation turn.
+The response uses the normal correlated `response` envelope:
+
+```json
+{"type":"response","id":"agent-remote:get_session_stats:1","success":true,"data":{"contextUsage":{"tokens":84000,"contextWindow":200000}}}
+```
+
+`tokens: null` means unknown, including immediately after compaction; it is not
+zero. An explicit unknown/unsupported-command response, an absent `contextUsage`
+capability, or a timeout disables probing until the next attachment. Other
+refresh failures mark the last known reading stale. Stats do not advance the
+transcript cursor, unread markers, or last activity.
+
+Pi supplies its native `contextUsage` snapshot, marked approximate because it
+can estimate trailing tool output. The Codex shim implements this command on a
+background worker, reading the current thread under `$CODEX_HOME/sessions`
+(default `~/.codex/sessions`). It uses `last_token_usage.total_tokens` and
+`model_context_window` from `token_count` records, never cumulative session or
+`turn.completed` totals. Native snapshots also carry `model` as `provider/id`
+and, when recorded, `updatedAt` in epoch milliseconds. Compaction invalidates
+the prior reading; a model selection cannot combine old usage with a new limit.
+
+The browser receives optional `contextUsage` on each session summary, with
+`state` (`ready`, `waiting`, `compacting`, `unavailable`, or `stale`), and optional
+`tokens`, `contextWindow`, `model`, `updatedAt`, and `approximate`. These snapshots
+live in hub memory; reconnecting browsers receive the latest reading, and a
+restarted hub asks the agent again. Older clients ignore the extra field.
+
+The optional `lastRequest` and `sessionUsage` objects under `contextUsage`
+carry `inputTokens`, `cachedInputTokens`, and `outputTokens`. The cached count
+is part of the input total. Pi-family agents (including Atom) supply the last
+request on a completed assistant message and session totals in the stats RPC.
+Their input total includes ordinary input, cache reads, and cache writes.
+The session total covers the messages the agent includes in its current stats.
+After a fresh hub attachment Atom's per-request breakdown becomes available
+with the next observed response. Both Codex shims use the agent's last-request
+and cumulative counters directly. Older shims can omit the breakdown.
+
+Tapping the ring shows cached and freshly processed input for the last request,
+its output, and the share of reported session input served from cache. When the
+last request on the selected model reused at least 10,000 input tokens, the
+model picker shows an inline notice about possible reprocessing on the next
+request. Switching models clears the old per-request reading.
+
+The composer displays an 18px ring immediately left of Send/Stop. Hover or
+keyboard focus shows a compact dark tooltip with abbreviated token counts and
+percentage. Click, tap, or keyboard activation opens a detail card with full
+counts, remaining capacity, and a progress bar. Approximate counts use a `~`
+prefix. Unknown usage is dashed; stale usage is dimmed and labelled. Amber starts
+at 80%, red at 95%. The unsent draft is excluded. The ring is absent from
+archived-session resume panels. Native Codex support requires updating the shim
+as well as the hub; old shims show usage unavailable.
+
+The hub does not send `get_messages`: the transcript is reconstructed from the
+event stream and the session log, not by asking the agent.
 
 **Correlation rule.** A command carrying an `id` must be answered with
 `{"type":"response","id":<the same id>,…}`. Events must never carry an `id` —
@@ -681,7 +790,7 @@ replacement need not emit them.)
 Two further events exist in the stream and do **not** come from Pi:
 
 ```jsonc
-{"type": "user_message", "text": "…"}
+{"type": "user_message", "text": "…", "requestId": "optional-client-request-id"}
 {"type": "notice", "level": "info" | "warn" | "error", "text": "…"}
 ```
 
@@ -772,3 +881,33 @@ Four files interpret this vocabulary and no others:
 
 If a change to this section does not touch one of those four, either the change
 is cosmetic or this table is out of date.
+
+## §4 Read-only local operations API (`/ops/v1/*`)
+
+An optional HTTP/JSON API for local read-only tooling running alongside the hub
+on the same machine (for example, a monitoring script or MCP server). Implemented
+in `packages/hub/src/ops.ts`.
+
+### Activation and security boundaries
+
+- **Disabled by default.** Every `/ops/v1/*` request returns `404` unless
+  `<state>/ops-token` exists as a regular file with no group/world permission
+  bits (`chmod 600`), contains at least 16 characters (trimmed), and differs from
+  the hub's pairing token.
+- **Direct loopback only.** Requests must arrive over a loopback socket
+  (`127.0.0.1` or `::1`), carry a loopback `Host` header, and include none of
+  `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, or
+  `Forwarded`. Reverse-proxied traffic receives `404`.
+- **Read-only with immediate revocation.** Only `GET` and `HEAD` are accepted
+  (`405` otherwise), authenticated via `Authorization: Bearer <ops-token>` with
+  constant-time comparison and `Cache-Control: no-store`. The token file is
+  re-checked per request so deleting or rotating it takes effect immediately.
+
+### Endpoints
+
+| Route | Query parameters | Returns |
+| --- | --- | --- |
+| `GET /ops/v1/overview` | — | Host statuses, session counts (`total`, `active`, `busy`, `archived`, `dead`, `byHost`, `byState`, `byTaskStatus`), up to 25 active sessions, up to 5 recent failures, and watch summary |
+| `GET /ops/v1/sessions` | `host`, `state`, `taskStatus`, `activeOnly`, `q`, `limit` (default 20, max 100), `offset` | Sanitized session summaries (`total`, `returned`, `offset`, `hasMore`, `sessions`); omits internal fields such as `piAccounts` |
+| `GET /ops/v1/sessions/<id>/transcript` | Tail mode (default when `since` is omitted and `tail` is not `0`/`false`): `before`, `limit` (default 25, max 100), `maxBytes` (default 24 KiB, range 1–64 KiB). Forward mode: `since`, `limit`, `maxBytes` | Projected transcript entries (`mode`, `session`, `headSeq`, `entries`, plus `olderCursor`/`hasOlder`/`trimmed` in tail mode or `seq`/`truncated`/`hasMore` in forward mode) |
+| `GET /ops/v1/watches` | `status` (`live` default, `all`, or a specific watch status), `host`, `sessionId`, `limit` (default 25, max 100) | Watch summaries (`enabled`, `total`, `returned`, `watches`) |

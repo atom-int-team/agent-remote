@@ -60,9 +60,10 @@ console.log("\nTRANSCRIPT");
   const projected = [
     { seq: 10, kind: "user", text: "question" },
     { seq: 11, kind: "steps", text: "2 steps", from: 11, through: 12, count: 2 },
-    { seq: 13, kind: "assistant", text: "answer" },
+    { seq: 13, kind: "assistant", text: "answer", ts: 1698430050000 },
   ];
   transcript.setHistory(projected);
+  check("saved replies retain their original timestamp", transcript.items.at(-1)?.replyAt === projected.at(-1).ts);
   const summary = transcript.items.find((item) => item.kind === "steps");
   check("Codex work starts as one unloaded step summary", summary?.kind === "steps" && summary.source === "codex" && summary.items === undefined);
   transcript.setStepsLoading(11, 12, "codex");

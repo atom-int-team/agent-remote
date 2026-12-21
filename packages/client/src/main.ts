@@ -8,6 +8,9 @@
  */
 
 import "./styles.css";
+import { icon } from "./render/icons.js";
+import { copyButton, copyContent } from "./clipboard.js";
+import { contextRingMarkup, bindContextRing, paintCacheNotice, paintContextRing } from "./context-ring.js";
 import { HostSetupDialog } from "./host-setup.js";
 import { WatchesDialog } from "./watches.js";
 import { PiAccountsDialog } from "./pi-accounts.js";
@@ -15,11 +18,14 @@ import { NotificationsDialog } from "./notifications.js";
 import type { SshTarget } from "./transport.js";
 import { showPairing } from "./pairing.js";
 import { agentLabel, dateGroup, filterSessions, matchesConversation } from "./navigation.js";
-import { fitSidebarWidth, installSidebarResize, WIDE_LAYOUT } from "./sidebar.js";
+import { fitSidebarWidth, installSidebarResize, installInspectorResize, WIDE_LAYOUT } from "./sidebar.js";
 import { FollowBottom } from "./follow-bottom.js";
 import { bindFileSession, closeFileSheet, closeFileViewer, configureFiles, handleFileClick, hydrateFiles } from "./files.js";
 import {
 	emptyHistoryPage,
+	initialHistorySource,
+	continuationSource,
+	historyCanContinue,
 	isCurrentRequest,
 	mergeHistoryThreads,
 	prependHistoryEntries,
@@ -29,8 +35,9 @@ import {
 import { Transcript, type StepsItem, type ToolItem } from "./render/transcript.js";
 import { visibleForest } from "./render/forest.js";
 import { hasLiveWork, sessionStateLabel, toolInput, TranscriptView } from "./render/view.js";
-import { connectionStatus, recentConnectionEvents, sessionEndStatus } from "./render/session-status.js";
+import { connectionStatus, connectionIndicator, cableIcon, recentConnectionEvents, sessionEndStatus } from "./render/session-status.js";
 import { type CodexThread, type ConnectionState, type HostStatus, type ModelInfo, type ReasoningLevel, type ServerMessage, type SessionSummary, Transport } from "./transport.js";
+import { applyNativeEvent, nativeReadOnlyReason, renderNativeDetails, renderNativePanel } from "./native.js";
 import { Outbox } from "./outbox.js";
 
 const TOKEN_KEY = "agent-remote.token";
@@ -96,6 +103,7 @@ interface App {
 	/** The host a new session would start on. Remembered across reloads. */
 	newSessionHost?: string;
 	sessions: SessionSummary[];
+	recentsDirty?: boolean;
 	/** Newest completed-turn cursor this browser has opened, by session. */
 	readSessions: Map<string, number>;
 	/** Parent rows the user has explicitly expanded; trees start collapsed. */
@@ -173,9 +181,9 @@ interface App {
 	clock?: number;
 	/** The open session's model picker: what the hub last told us, and its state. */
 	models?: ModelInfo;
+	modelCache: Map<string, ModelInfo>;
 	modelRequestId?: string;
 	modelsLoading?: boolean;
-	/** Which chip's sheet is open over the transcript, if either. */
 	sheet?: "model" | "reasoning";
 	/** Highest seq received, shown by the ?debug=1 meter. Diagnostics only. */
 	debugSeq?: number;
@@ -276,7 +284,7 @@ function start(): void {
 		transport: new Transport(token, {
 			onMessage: (msg) => onMessage(app, msg),
 			onConnectionState: (state, detail) => onConnectionState(app, state, detail),
-			onResume: () => flushOutbox(app),
+			onResume: () => { flushOutbox(app); requestModels(app); },
 		}),
 		hosts: [],
 		historyHosts: [],
@@ -308,11 +316,12 @@ function start(): void {
 		codexStepRequests: new Map(),
 		outbox: new Outbox(),
 		connection: "connecting",
+		modelCache: new Map(),
 		transcript: new Transcript(),
 		pendingForce: false,
 	};
 
-	app.piAccounts = new PiAccountsDialog(app.transport, () => paintHosts(app));
+	app.piAccounts = new PiAccountsDialog(app.transport, () => { paintHosts(app); paintComposerControls(app); });
 	app.watches = new WatchesDialog(
 		app.transport,
 		() => app.sessions,
@@ -451,30 +460,6 @@ function renderPairing(error = ""): void {
 	}, error);
 }
 
-/** A single sidebar stays mounted while the conversation and history views change. */
-function icon(name: "sidebar" | "plus" | "search" | "history" | "hosts" | "watches" | "settings" | "filter" | "copy" | "check" | "bell" | "account" | "sign-out"): string {
-	const paths = {
-		sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
-		plus: '<path d="M12 5v14M5 12h14"/>',
-		search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
-		history: '<path d="M3 11a9 9 0 1 1 2.5 7M3 4v7h7M12 7v5l3 2"/>',
-		hosts: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>',
-		// The ◷ this row used to be, drawn at the set's size and stroke. No arrow,
-		// so it does not read as History's clock two rows up.
-		watches: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5h4.5"/>',
-		settings: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
-		// Upright sliders, where Settings' are laid flat: the two sit in the same
-		// column and must not read as the same control at 14px.
-		filter: '<path d="M8 4v5M8 15v5M16 4v7M16 17v3"/><circle cx="8" cy="12" r="2.6"/><circle cx="16" cy="14" r="2.6"/>',
-		copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/>',
-		check: '<path d="m5 12 4 4L19 6"/>',
-		bell: '<path d="M6 10a6 6 0 0 1 12 0v4l2 3H4l2-3Z"/><path d="M10 19.5a2 2 0 0 0 4 0"/>',
-		account: '<circle cx="12" cy="7.5" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>',
-		"sign-out": '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9"/>',
-	};
-	return `<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
-}
-
 function sidebarButton(): string {
 	return `<button class="icon sidebar-toggle" type="button" data-toggle-sidebar aria-label="Toggle sidebar" aria-controls="list-region" aria-keyshortcuts="Control+B Meta+B" title="Toggle sidebar (Ctrl+B / ⌘B)">${icon("sidebar")}</button>`;
 }
@@ -507,9 +492,10 @@ function setSectionCollapsed(app: App, key: string, collapsed: boolean): void {
 			if (content) content.hidden = collapsed;
 		}
 	}
+	if (key === "recents" && !collapsed && app.recentsDirty) paintList(app);
 }
 
-function updateSidebar(): void {
+function updateSidebar(app: App): void {
 	fitSidebarWidth();
 	const visible = WIDE_LAYOUT.matches
 		? document.documentElement.dataset.sidebar !== "collapsed"
@@ -521,9 +507,10 @@ function updateSidebar(): void {
 	const backdrop = document.getElementById("sidebar-backdrop") as HTMLButtonElement | null;
 	if (backdrop) backdrop.hidden = WIDE_LAYOUT.matches || !visible;
 	for (const button of root.querySelectorAll("[data-toggle-sidebar]")) button.setAttribute("aria-expanded", String(visible));
+	if (visible && app.recentsDirty) paintList(app);
 }
 
-function toggleSidebar(force?: boolean, preserveFocus = false): void {
+function toggleSidebar(app: App, force?: boolean, preserveFocus = false): void {
 	closeSessionMenu();
 	const focused = document.activeElement as HTMLElement | null;
 	const doc = document.documentElement;
@@ -535,7 +522,7 @@ function toggleSidebar(force?: boolean, preserveFocus = false): void {
 		const open = force ?? doc.dataset.drawer !== "open";
 		doc.dataset.drawer = open ? "open" : "closed";
 	}
-	updateSidebar();
+	updateSidebar(app);
 	if (preserveFocus && focused?.isConnected && !focused.closest("[inert]") && focused.getClientRects().length) {
 		focused.focus({ preventScroll: true });
 		return;
@@ -550,20 +537,19 @@ function toggleSidebar(force?: boolean, preserveFocus = false): void {
 function renderShell(app: App): void {
 	document.documentElement.dataset.sidebar = localStorage.getItem(SIDEBAR_KEY) === "true" ? "collapsed" : "expanded";
 	root.innerHTML = `
+		<div id="clipboard-status" class="clipboard-status" role="status"></div>
 		<div class="banner" id="banner" hidden></div>
 		<div class="shell" id="shell">
 			<button id="sidebar-backdrop" class="sidebar-backdrop" type="button" aria-label="Close sidebar" hidden></button>
 			<aside class="region region-list" id="list-region" aria-label="Conversations">
-				<header class="sidebar-brand"><span>Agent Remote</span>${sidebarButton()}</header>
+				<header class="sidebar-brand"><span>Agent Remote</span><div class="sidebar-actions"><button class="icon sidebar-search" id="search-chats" type="button" aria-label="Search history" aria-keyshortcuts="Control+K Meta+K" title="Search history (Ctrl+K / ⌘K)">${icon("search")}</button>${sidebarButton()}</div></header>
 				<nav class="sidebar-nav" aria-label="Navigation">
 					<button class="nav-item" id="new" type="button">${icon("plus")}<span>New chat</span></button>
 				</nav>
 				<div class="list-controls" id="list-controls">
-					<label class="search-box">${icon("search")}<input id="chat-search" type="search" placeholder="Search chats" aria-label="Search chats by title or directory" autocomplete="off" /></label>
-					<div class="recents-heading">${sectionToggle(app, "recents", "Recents", "recent-filter list")}<button class="filter-pick" id="recent-filter" type="button" aria-haspopup="menu" aria-label="Filter conversations" title="Filter conversations"${app.collapsedSections.has("recents") ? " hidden" : ""}>${icon("filter")}</button></div>
+					<div class="recents-heading">${sectionToggle(app, "recents", "Recents", "recent-filter list")}<button class="filter-pick" id="recent-filter" type="button" aria-haspopup="dialog" aria-label="Filter conversations" title="Filter conversations"${app.collapsedSections.has("recents") ? " hidden" : ""}>${icon("filter")}</button></div>
 				</div>
 				<div class="list" id="list"${app.collapsedSections.has("recents") ? " hidden" : ""}></div>
-				<button class="nav-item rail-item browse-history" type="button" data-section="codex">${icon("history")}<span>Browse history</span></button>
 				<footer class="sidebar-footer">
 					<button class="nav-item" id="hosts-nav" type="button" aria-haspopup="dialog" aria-expanded="false">${icon("hosts")}<span>Hosts</span><span class="hosts-count" id="hosts-count"></span></button>
 					<button class="nav-item" id="watches-nav" type="button">${icon("watches")}<span>Watches</span><span id="watch-count" hidden></span></button>
@@ -572,22 +558,41 @@ function renderShell(app: App): void {
 			</aside>
 			<div id="sidebar-resize" class="sidebar-resize" role="separator" tabindex="0" aria-label="Resize sidebar" aria-orientation="vertical" aria-controls="list-region" aria-valuemin="220" aria-valuemax="600" aria-valuenow="288" title="Drag to resize sidebar. Double-click to reset."></div>
 			<section class="region region-detail" id="detail-region"></section>
+			<div id="inspector-resize" class="inspector-resize" role="separator" tabindex="0" aria-label="Resize tool panel" aria-orientation="vertical" aria-controls="inspector-region" aria-valuemin="320" aria-valuemax="900" aria-valuenow="380" title="Drag to resize tool panel. Double-click to reset."></div>
 			<aside class="region region-inspector" id="inspector-region" aria-label="Tool call"></aside>
 		</div>`;
 	installSidebarResize();
+	installInspectorResize();
+	// Typesetting the initial TeX can grow the newest reply after its paint.
+	document.addEventListener("ar-math-ready", () => app.follow?.pin());
+	document.getElementById("list")?.addEventListener("click", event => {
+		const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button");
+		if (!button) return;
+		const { id, tree, sessionMenu } = button.dataset;
+		if (id) openSession(app, id);
+		else if (sessionMenu) openSessionMenu(app, button, sessionMenu);
+		else if (tree) {
+			if (!app.expandedSessionTrees.delete(tree)) app.expandedSessionTrees.add(tree);
+			storeStringSet(EXPANDED_TREES_KEY, app.expandedSessionTrees);
+			paintList(app);
+		}
+	});
 	root.addEventListener("click", (event) => {
+		const copy = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-copy]");
+		if (copy) {
+			const text = contentToCopy(app, copy);
+			if (typeof text === "string") void copyContent(copy, text, document.getElementById("clipboard-status")!);
+			return;
+		}
 		const section = (event.target as HTMLElement).closest<HTMLElement>("[data-collapse]");
 		if (section?.dataset.collapse) {
 			closeSessionMenu();
 			setSectionCollapsed(app, section.dataset.collapse, !app.collapsedSections.has(section.dataset.collapse));
 		}
 		const target = (event.target as HTMLElement).closest<HTMLElement>("[data-toggle-sidebar], #sidebar-backdrop");
-		if (target) toggleSidebar(target.id === "sidebar-backdrop" ? false : undefined);
+		if (target) toggleSidebar(app, target.id === "sidebar-backdrop" ? false : undefined);
 	});
 	document.getElementById("hosts-nav")?.addEventListener("click", () => openHostsSheet(app));
-	for (const item of root.querySelectorAll<HTMLElement>(".rail-item[data-section]")) {
-		item.addEventListener("click", () => item.dataset.section === "codex" ? renderCodex(app) : renderList(app));
-	}
 	document.getElementById("new")?.addEventListener("click", () => renderList(app));
 	document.getElementById("watches-nav")?.addEventListener("click", () => app.watches?.open());
 	document.getElementById("settings")?.addEventListener("click", (event) => {
@@ -607,29 +612,50 @@ function renderShell(app: App): void {
 		armMenuDismissal(menu, close);
 	});
 	document.getElementById("recent-filter")?.addEventListener("click", (event) => openFilterMenu(app, event.currentTarget as HTMLElement));
-	document.getElementById("chat-search")?.addEventListener("input", (event) => {
-		app.query = (event.target as HTMLInputElement).value;
-		syncFilters(app);
-		paintSectionList(app);
-	});
+	const openSearch = (): void => {
+		if (app.screen !== "codex") renderCodex(app);
+		else setPane(app);
+		document.getElementById("history-search")?.focus();
+	};
+	document.getElementById("search-chats")?.addEventListener("click", openSearch);
 	WIDE_LAYOUT.addEventListener("change", () => {
 		document.documentElement.dataset.drawer = "closed";
-		updateSidebar();
+		updateSidebar(app);
 	});
+	const syncViewport = () => {
+		const viewport = window.visualViewport;
+		if (viewport && viewport.scale === 1 && PHONE_COMPOSER.matches) {
+			document.documentElement.style.setProperty("--conversation-viewport", `${viewport.height}px`);
+			document.documentElement.style.setProperty("--conversation-top", `${viewport.offsetTop}px`);
+		} else {
+			document.documentElement.style.removeProperty("--conversation-viewport");
+			document.documentElement.style.removeProperty("--conversation-top");
+		}
+		const picker = document.getElementById("picker-sheet");
+		if (picker && app.sheet) positionSheet(picker, app.sheet);
+	};
+	syncViewport();
+	window.addEventListener("resize", syncViewport);
+	PHONE_COMPOSER.addEventListener("change", () => updateControls(app));
+	window.visualViewport?.addEventListener("resize", syncViewport);
+	window.visualViewport?.addEventListener("scroll", syncViewport);
 	window.addEventListener("popstate", () => applyRoute(app, location.hash));
 	window.addEventListener("keydown", (ev) => {
 		if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && !ev.isComposing && ev.key.toLowerCase() === "b") {
 			ev.preventDefault();
-			if (!ev.repeat) toggleSidebar(undefined, true);
+			if (!ev.repeat) toggleSidebar(app, undefined, true);
 			return;
 		}
 		if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
 			ev.preventDefault();
-			toggleSidebar(true);
-			document.getElementById("chat-search")?.focus();
+			openSearch();
+		}
+		if (ev.key === "Escape" && app.sheet) {
+			closeSheet(app);
+			return;
 		}
 		if (ev.key === "Escape" && !closeOpenMenu) {
-			if (document.documentElement.dataset.drawer === "open") toggleSidebar(false);
+			if (document.documentElement.dataset.drawer === "open") toggleSidebar(app, false);
 			else if (app.inspect) closeInspector(app);
 		}
 		if (ev.key === "Tab" && !WIDE_LAYOUT.matches && document.documentElement.dataset.drawer === "open") {
@@ -659,27 +685,65 @@ function renderShell(app: App): void {
  * menu leads with the way back out.
  */
 function openFilterMenu(app: App, anchor: HTMLElement): void {
-	const rows = (kind: "agent" | "host", values: string[], active: string): string => {
-		const label = (value: string): string => (kind === "agent" ? agentLabel(value) : value);
-		return `<p class="menu-group">${kind === "agent" ? "Agent" : "Host"}</p>` +
-			[["", `All ${kind === "agent" ? "agents" : "hosts"}`] as const, ...values.map((value) => [value, label(value)] as const)]
-				.map(([value, text]) =>
-					`<button type="button" role="menuitem" data-filter-kind="${kind}" data-filter-value="${escapeAttr(value)}"${value === active ? ' class="chosen"' : ""}>${escapeAttr(text)}</button>`)
-				.join("");
+	type Kind = "agent" | "host";
+	const { menu, close } = openAnchoredMenu(anchor, "Filter chats", "", "end", "filter-menu", "dialog");
+	let choosing: Kind | undefined;
+	const apply = (): void => {
+		paintSectionList(app);
+		if (app.screen === "codex") requestVisibleHistory(app);
 	};
-	const { menu, close } = openAnchoredMenu(anchor, "Filter conversations", 
-		rows("agent", filterAgents(app), app.agentFilter) + rows("host", filterHosts(app), app.hostFilter));
-	for (const button of menu.querySelectorAll<HTMLButtonElement>("[data-filter-kind]")) {
-		button.addEventListener("click", () => {
-			close();
-			if (button.dataset.filterKind === "agent") app.agentFilter = button.dataset.filterValue ?? "";
-			else app.hostFilter = button.dataset.filterValue ?? "";
-			syncFilters(app);
-			paintSectionList(app);
-			if (app.screen === "codex") requestVisibleHistory(app);
+	const showFields = (focus: Kind = "agent"): void => {
+		choosing = undefined;
+		const field = (kind: Kind, value: string): string => `<button class="filter-field" type="button" data-recent-filter="${kind}" aria-label="Filter by ${kind}: ${escapeAttr(value)}"><span class="filter-field-label">${kind === "agent" ? "Agent" : "Host"}</span><span class="filter-field-value">${escapeAttr(value)}</span>${sectionChevron()}</button>`;
+		menu.innerHTML = `<div class="filter-menu-heading"><span>Filter chats</span><button type="button" data-reset-filters${!app.agentFilter && !app.hostFilter ? " disabled" : ""}>Reset</button></div>` +
+			field("agent", app.agentFilter ? agentLabel(app.agentFilter) : "All agents") + field("host", app.hostFilter || "All hosts");
+		for (const button of menu.querySelectorAll<HTMLButtonElement>("[data-recent-filter]")) {
+			button.addEventListener("click", () => showOptions(button.dataset.recentFilter as Kind));
+		}
+		menu.querySelector("[data-reset-filters]")?.addEventListener("click", () => {
+			app.agentFilter = app.hostFilter = "";
+			apply();
+			showFields();
 		});
-	}
+		menu.querySelector<HTMLElement>(`[data-recent-filter="${focus}"]`)?.focus({ preventScroll: true });
+	};
+	const showOptions = (kind: Kind): void => {
+		choosing = kind;
+		const values = kind === "agent" ? filterAgents(app) : filterHosts(app);
+		const active = kind === "agent" ? app.agentFilter : app.hostFilter;
+		const options: Array<readonly [string, string]> = [["", `All ${kind === "agent" ? "agents" : "hosts"}`], ...values.map(value => [value, kind === "agent" ? agentLabel(value) : value] as const)];
+		menu.innerHTML = `<button type="button" class="filter-back" aria-label="Back to filters">${sectionChevron()}<span>${kind === "agent" ? "Agent" : "Host"}</span></button><div class="filter-options" role="group" aria-label="${kind === "agent" ? "Agent" : "Host"} options">${options.map(([value, label]) => `<button type="button" class="filter-option" data-filter-value="${escapeAttr(value)}" aria-pressed="${value === active}"><span>${escapeAttr(label)}</span>${value === active ? icon("check") : ""}</button>`).join("")}</div>`;
+		menu.querySelector(".filter-back")?.addEventListener("click", () => showFields(kind));
+		for (const button of menu.querySelectorAll<HTMLButtonElement>("[data-filter-value]")) {
+			button.addEventListener("click", () => {
+				if (kind === "agent") app.agentFilter = button.dataset.filterValue ?? "";
+				else app.hostFilter = button.dataset.filterValue ?? "";
+				apply();
+				showFields(kind);
+			});
+		}
+		const selected = menu.querySelector<HTMLElement>('[aria-pressed="true"]');
+		selected?.focus({ preventScroll: true });
+		selected?.scrollIntoView({ block: "nearest" });
+	};
+	menu.addEventListener("keydown", (event) => {
+		if (!choosing) return;
+		if (event.key === "Escape" || event.key === "ArrowLeft") {
+			event.preventDefault();
+			event.stopPropagation();
+			showFields(choosing);
+		} else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+			event.preventDefault();
+			const options = [...menu.querySelectorAll<HTMLElement>("[data-filter-value]")];
+			const at = options.indexOf(document.activeElement as HTMLElement);
+			const next = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1 : (at + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+			options[next]?.focus({ preventScroll: true });
+			options[next]?.scrollIntoView({ block: "nearest" });
+		}
+	});
+	showFields();
 	armMenuDismissal(menu, close);
+	menu.querySelector<HTMLElement>('[data-recent-filter="agent"]')?.focus({ preventScroll: true });
 }
 
 /** Every agent, and every host, this hub has shown us — the filters' vocabulary. */
@@ -689,8 +753,13 @@ function filterAgents(app: App): string[] {
 	return agents;
 }
 
+function publicHostOf(app: App, host: string): string {
+	return app.sessions.find(session => session.host === host && session.publicHost)?.publicHost ?? app.hostStatuses.find(status => status.name === host)?.publicHost ?? host;
+}
+
 function filterHosts(app: App): string[] {
-	const hosts = [...new Set([...app.hosts, ...app.sshTargets.map(target => target.alias), ...app.historyHosts, ...app.historySources.map((source) => source.host), ...app.sessions.map((session) => session.targetCluster ?? session.host)])].sort();
+	const known = new Set([...app.hosts, ...app.sshTargets.map(target => target.alias), ...app.historyHosts, ...app.historySources.map((source) => source.host), ...app.sessions.map((session) => session.publicHost ?? session.targetCluster ?? session.host)]);
+	const hosts = [...new Set([...known].map(host => publicHostOf(app, host)))].sort();
 	if (app.hostFilter && !hosts.includes(app.hostFilter)) hosts.push(app.hostFilter);
 	return hosts;
 }
@@ -713,11 +782,9 @@ function wireFilters(app: App, region: HTMLElement): void {
 }
 
 function syncFilters(app: App): void {
-	const agents = filterAgents(app);
-	const hosts = filterHosts(app);
 	for (const select of root.querySelectorAll<HTMLSelectElement>("[data-filter]")) {
 		const isAgent = select.dataset.filter === "agent";
-		const values = isAgent ? agents : hosts;
+		const values = isAgent ? filterAgents(app) : filterHosts(app);
 		const value = isAgent ? app.agentFilter : app.hostFilter;
 		const html = `<option value="">All ${isAgent ? "agents" : "hosts"}</option>` + values.map((key) => `<option value="${escapeAttr(key)}">${escapeAttr(isAgent ? agentLabel(key) : key)}</option>`).join("");
 		if (select.innerHTML !== html) select.innerHTML = html;
@@ -739,7 +806,7 @@ function syncFilters(app: App): void {
 		trigger.setAttribute("aria-label", label);
 		trigger.setAttribute("title", label);
 	}
-	for (const input of root.querySelectorAll<HTMLInputElement>("#chat-search, #history-search")) {
+	for (const input of root.querySelectorAll<HTMLInputElement>("#history-search")) {
 		if (input.value !== app.query) input.value = app.query;
 	}
 }
@@ -809,15 +876,9 @@ function applyRoute(app: App, hash: string): void {
 function setPane(app: App): void {
 	const detail = app.screen !== "sessions";
 	document.documentElement.dataset.drawer = "closed";
-	updateSidebar();
+	updateSidebar(app);
 	document.documentElement.dataset.pane = detail ? "detail" : "list";
 	document.documentElement.dataset.section = app.section;
-	for (const item of root.querySelectorAll<HTMLElement>(".rail-item[data-section]")) {
-		const selected = item.dataset.section === app.section;
-		item.classList.toggle("selected", selected);
-		if (selected) item.setAttribute("aria-current", "true");
-		else item.removeAttribute("aria-current");
-	}
 }
 
 // ── inspector ─────────────────────────────────────────────────────────────────
@@ -831,6 +892,7 @@ function setPane(app: App): void {
  * leaves room for a 288px sidebar, a 380px inspector and readable prose.
  */
 const INSPECTOR = window.matchMedia("(min-width: 1400px)");
+const inspectorPaints = new WeakMap<HTMLElement, { key: string; input?: string; output?: string }>();
 
 /**
  * Show a tool call beside the transcript instead of inside it.
@@ -877,6 +939,20 @@ function findTool(app: App, toolId: string): ToolItem | undefined {
 	return undefined;
 }
 
+function contentToCopy(app: App, button: HTMLButtonElement): string | undefined {
+	if (button.dataset.copy === "reply") {
+		const id = button.closest<HTMLElement>(".item-assistant[data-id]")?.dataset.id;
+		return id ? app.view?.replyText(id) : undefined;
+	}
+	if (button.dataset.copy === "code") return button.closest(".code-snippet")?.querySelector("pre code")?.textContent ?? undefined;
+	const id = button.closest<HTMLElement>(".item-tool[data-id]")?.dataset.id ?? app.inspect?.toolId;
+	const tool = id && findTool(app, id);
+	if (!tool) return;
+	if (button.dataset.copy === "output") return tool.result ?? tool.partial;
+	const command = tool.args?.command ?? tool.args?.cmd;
+	return typeof command === "string" ? command : undefined;
+}
+
 /**
  * Draw the panel from the transcript as it stands right now.
  *
@@ -894,6 +970,7 @@ function paintInspector(app: App): void {
 		document.documentElement.removeAttribute("data-inspect");
 		fitSidebarWidth();
 		region.textContent = "";
+		inspectorPaints.delete(region);
 		return;
 	}
 	document.documentElement.dataset.inspect = "on";
@@ -909,29 +986,57 @@ function paintInspector(app: App): void {
 			? "failed"
 			: "done";
 
-	region.innerHTML = `
+	const key = JSON.stringify([app.inspect!.sessionId, tool.id]);
+	let previous = inspectorPaints.get(region);
+	if (previous?.key !== key) {
+		region.innerHTML = `
 		<header class="topbar inspector-head">
 			<div class="title">
-				<div class="session-title">${escapeAttr(tool.name)}</div>
-				<div class="session-subtitle">${escapeAttr(elapsed)}</div>
+				<div class="session-title"></div>
+				<div class="session-subtitle"></div>
 			</div>
 			<button class="icon" id="inspector-close" title="Close" aria-label="Close">✕</button>
 		</header>
 		<div class="inspector-body">
-			${tool.childId ? `<a class="open-child" href="#" data-session="${escapeAttr(tool.childId)}">Open this session ›</a>` : ""}
-			<div class="inspector-input">${toolInput(tool)}</div>
-			<h3 class="inspector-label">${tool.isError ? "Error" : "Output"}</h3>
-			<pre class="inspector-pre${tool.isError ? " inspector-error" : ""}">${
-				body ? escapeAttr(truncateOutput(body)) : `<span class="dim">${running ? "no output yet" : "no output"}</span>`
-			}</pre>
+			<a class="open-child" href="#" hidden>Open this session ›</a>
+			<div class="inspector-input"></div>
+			<div class="copy-heading"><h3 class="inspector-label"></h3>${copyButton("output")}</div>
+			<pre class="inspector-pre"></pre>
 		</div>`;
+		previous = { key };
+		inspectorPaints.set(region, previous);
+		region.querySelector("#inspector-close")?.addEventListener("click", () => closeInspector(app));
+		region.querySelector<HTMLElement>(".open-child")?.addEventListener("click", (ev) => {
+			ev.preventDefault();
+			const child = (ev.currentTarget as HTMLElement).dataset.session;
+			if (child) openSession(app, child, app.backTo);
+		});
+	}
 
-	document.getElementById("inspector-close")?.addEventListener("click", () => closeInspector(app));
-	region.querySelector<HTMLElement>(".open-child")?.addEventListener("click", (ev) => {
-		ev.preventDefault();
-		const child = (ev.currentTarget as HTMLElement).dataset.session;
-		if (child) openSession(app, child, app.backTo);
-	});
+	// Keep the scroll container and unchanged content alive during wheel/touch gestures.
+	const setText = (selector: string, text: string): void => {
+		const element = region.querySelector(selector)!;
+		if (element.textContent !== text) element.textContent = text;
+	};
+	setText(".session-title", tool.name);
+	setText(".session-subtitle", elapsed);
+	setText(".inspector-label", tool.isError ? "Error" : "Output");
+	region.querySelector<HTMLButtonElement>('[data-copy="output"]')!.hidden = !body;
+	const child = region.querySelector<HTMLElement>(".open-child")!;
+	child.hidden = !tool.childId;
+	child.dataset.session = tool.childId ?? "";
+	const input = toolInput(tool);
+	if (previous.input !== input) {
+		region.querySelector(".inspector-input")!.innerHTML = input;
+		previous.input = input;
+	}
+	const output = body ? escapeAttr(truncateOutput(body)) : `<span class="dim">${running ? "no output yet" : "no output"}</span>`;
+	const pre = region.querySelector(".inspector-pre")!;
+	pre.classList.toggle("inspector-error", tool.isError);
+	if (previous.output !== output) {
+		pre.innerHTML = output;
+		previous.output = output;
+	}
 }
 
 /**
@@ -1049,7 +1154,7 @@ function renderList(app: App): void {
 
 	setPane(app);
 	renderDetailPlaceholder(app);
-	updateSidebar();
+	updateSidebar(app);
 	paintList(app);
 	syncRoute(app);
 }
@@ -1148,7 +1253,7 @@ function tunnelRows(app: App, current: boolean): string {
 		!current || !host.connected || host.allocationState === "released" ? "none" : host.busy ? "working" : "connected";
 	const rank = { working: 0, connected: 1, none: 2 };
 	return [...app.hostStatuses]
-		.sort((a, b) => rank[kindOf(a)] - rank[kindOf(b)])
+		.sort((a, b) => (a.publicHost ?? a.name).localeCompare(b.publicHost ?? b.name) || rank[kindOf(a)] - rank[kindOf(b)])
 		.map((host) => {
 			const facts: string[] = [];
 			const stale = !current || !host.connected;
@@ -1167,7 +1272,7 @@ function tunnelRows(app: App, current: boolean): string {
 			return `<div class="tunnel">
 				<span class="status-dot status-${kindOf(host)}" aria-hidden="true"></span>
 				<span class="tunnel-copy">
-					<span class="tunnel-name">${escapeAttr(host.name)}${tag}</span>
+					<span class="tunnel-name">${escapeAttr(host.publicHost ?? host.name)}${host.native ? ` · ${escapeAttr(host.node ?? host.name)} · Codex terminal` : ""}${tag}</span>
 					<span class="tunnel-facts" title="${escapeAttr(facts.join(" · "))}">${escapeAttr(facts.join(" · "))}</span>
 				</span>
 			</div>`;
@@ -1335,7 +1440,7 @@ function renderCodex(app: App): void {
 }
 
 function visibleHistorySources(app: App): Array<{ host: string; agent: string }> {
-	return app.historySources.filter(({ host, agent }) => (!app.hostFilter || app.hostFilter === host) &&
+	return app.historySources.filter(({ host, agent }) => (!app.hostFilter || app.hostFilter === publicHostOf(app, host)) &&
 		(!app.agentFilter || app.agentFilter === agent));
 }
 
@@ -1383,13 +1488,13 @@ function paintCodex(app: App): void {
 			<button class="session history-row" data-thread="${escapeAttr(thread.threadId)}" data-host="${escapeAttr(thread.host)}" data-agent="${escapeAttr(thread.agent ?? "codex")}" type="button" aria-label="${escapeAttr(title)}, ${escapeAttr(signal.label)}">
 				<span class="status-dot status-${signal.kind}" aria-hidden="true"></span>
 				<span class="session-copy"><span class="session-title" title="${escapeAttr(title)}">${escapeAttr(title)}</span>
-					<span class="session-meta"><span>${escapeAttr(thread.host)}</span><span>${escapeAttr(agent)}</span><span class="codex-cwd" title="${escapeAttr(thread.cwd)}">${escapeAttr(thread.cwd)}</span><span class="when">${escapeAttr(relativeTime(thread.modified))}</span></span>
+					<span class="session-meta"><span>${escapeAttr(publicHostOf(app, thread.host))}</span><span>${escapeAttr(agent)}</span>${thread.resolution === "conflict" ? "<span>Multiple versions</span>" : ""}<span class="codex-cwd" title="${escapeAttr(thread.cwd)}">${escapeAttr(thread.cwd)}</span><span class="when">${escapeAttr(relativeTime(thread.modified))}</span></span>
 				</span>
 			</button></div>`;
 	}).join("");
 	const controls = sources.map(({ host, agent }) => {
 		const page = pageFor(app, host, agent);
-		const label = `${agentLabel(agent)} on ${host}`;
+		const label = `${agentLabel(agent)} on ${publicHostOf(app, host)}`;
 		if (page.error) return `<div class="history-error"><p>${escapeAttr(label)}: ${escapeAttr(page.error)}</p><button type="button" data-history-retry="${escapeAttr(host)}" data-history-agent="${escapeAttr(agent)}">Retry ${escapeAttr(label)}</button></div>`;
 		if (page.loading) return `<p class="empty compact" role="status">Loading ${escapeAttr(label)} history…</p>`;
 		return page.hasMore ? `<button class="show-more" type="button" data-history-more="${escapeAttr(host)}" data-history-agent="${escapeAttr(agent)}">Load more · ${escapeAttr(label)}</button>` : "";
@@ -1435,6 +1540,8 @@ function openHistoryPreview(app: App, thread: CodexThread): void {
 		host: thread.host,
 		agent: thread.agent,
 		threadId: thread.threadId,
+		source: initialHistorySource(thread),
+		resolution: thread.resolution,
 		entries: [],
 		hasOlder: false,
 		loading: false,
@@ -1445,15 +1552,16 @@ function openHistoryPreview(app: App, thread: CodexThread): void {
 			${sidebarButton()}
 			<div class="title">
 				<div class="session-title">${escapeAttr(thread.name || thread.threadId.slice(0, 12))}</div>
-				<div class="session-subtitle">${escapeAttr(agentLabel(thread.agent ?? app.historyAgents[thread.host] ?? "codex"))} · ${escapeAttr(thread.host)} · ${escapeAttr(thread.cwd || "unknown directory")}</div>
+				<div class="session-subtitle">${escapeAttr(agentLabel(thread.agent ?? app.historyAgents[thread.host] ?? "codex"))} · ${escapeAttr(publicHostOf(app, thread.host))} · ${escapeAttr(thread.cwd || "unknown directory")}</div>
 			</div>
 		</header>
 		<button class="history-back quiet-button" id="back" type="button">← Browse history</button>
+		${thread.resolution === "conflict" ? `<div class="history-source-picker"><label>Multiple versions — choose the history to open<select id="history-source"><option value="">Choose a source…</option>${(thread.sources ?? []).map(source => `<option value="${escapeAttr(source.sourceId)}">${escapeAttr(source.sourceId)}${source.activityAt ? ` · ${escapeAttr(source.activityAt)}` : ""}</option>`).join("")}</select></label><p>These copies contain different conversation turns. Your choice is used for reading and continuing this conversation.</p></div>` : thread.resolution ? `<p class="history-source-hint">${escapeAttr(thread.resolution === "browse-only" ? "History from the login source is available to browse." : thread.ownerSource ? `Shared terminal history on ${thread.ownerSource}` : "This history has no compute owner yet.")}</p>` : ""}
 		<div class="history-prefix"><button id="preview-earlier" type="button" hidden></button></div>
 		<div class="transcript" id="transcript"></div>
 		<div class="composer history-actions">
 			<div class="resume-panel">
-				<p class="resume-status">Open this conversation to pick up where you left off.</p>
+				<p class="resume-status">${thread.resolution === "browse-only" ? "The latest version is in login-node storage. Continuing requires an explicit migration to a compute home." : thread.resolution === "conflict" ? "Choose a source above before continuing." : "Open this conversation to pick up where you left off."}</p>
 				<button class="primary resume-button" id="continue-codex" type="button">Continue this conversation</button>
 			</div>
 		</div>`;
@@ -1464,8 +1572,6 @@ function openHistoryPreview(app: App, thread: CodexThread): void {
 	// exists to stop, and it does not become acceptable on this screen.
 	bindFileSession(undefined);
 	app.view = new TranscriptView(transcriptElement, undefined, { onPaint: (el) => hydrateFiles(el), onLoadSteps: (steps) => requestActivitySteps(app, steps) });
-	app.follow?.dispose();
-	app.follow = new FollowBottom(transcriptElement);
 	installHistoryPaging(app, transcriptElement);
 	transcriptElement.addEventListener("click", (ev) => {
 		if (handleFileClick(ev.target as HTMLElement)) {
@@ -1483,20 +1589,32 @@ function openHistoryPreview(app: App, thread: CodexThread): void {
 		if (app.historyPreview?.error) requestPreviewChunk(app, true);
 	});
 	document.getElementById("continue-codex")?.addEventListener("click", () => {
-		if (!app.historyPreview || app.adoptRequestId) return;
+		if (!app.historyPreview || app.adoptRequestId || !historyCanContinue(thread, app.historyPreview.source)) return;
 		const requestId = nextHistoryRequest(app, `adopt:${thread.host}`);
 		app.adoptRequestId = requestId;
 		paintPreviewControls(app);
-		app.transport.send({ type: "adopt_codex", requestId, host: thread.host, agent: thread.agent, threadId: thread.threadId });
+		app.transport.send({ type: "adopt_codex", requestId, host: thread.host, agent: thread.agent, threadId: thread.threadId, source: continuationSource(thread, app.historyPreview.source) });
+	});
+	document.getElementById("history-source")?.addEventListener("change", (event) => {
+		const preview = app.historyPreview;
+		if (!preview) return;
+		preview.source = (event.target as HTMLSelectElement).value || undefined;
+		preview.entries = []; preview.through = undefined; preview.olderCursor = undefined;
+		preview.hasOlder = false; preview.loading = false; preview.requestId = undefined; preview.error = undefined;
+		app.transcript.reset(); app.codexStepRequests.clear();
+		app.view?.render(app.transcript.items, false);
+		paintPreviewControls(app);
+		if (preview.source) requestPreviewChunk(app, false);
 	});
 	setPane(app);
 	syncRoute(app);
-	requestPreviewChunk(app, false);
+	paintPreviewControls(app);
+	if (thread.resolution !== "conflict") requestPreviewChunk(app, false);
 }
 
 function requestPreviewChunk(app: App, older: boolean): void {
 	const preview = app.historyPreview;
-	if (!preview || preview.loading) return;
+	if (!preview || preview.loading || (preview.resolution === "conflict" && !preview.source)) return;
 	if (older) {
 		const transcript = document.getElementById("transcript");
 		app.historyScrollHeight = transcript?.scrollHeight;
@@ -1512,6 +1630,7 @@ function requestPreviewChunk(app: App, older: boolean): void {
 		host: preview.host,
 		agent: preview.agent,
 		threadId: preview.threadId,
+		source: preview.source,
 		before: older ? preview.olderCursor : undefined,
 		through: older ? preview.through : undefined,
 	});
@@ -1528,11 +1647,13 @@ function paintPreviewControls(app: App): void {
 		earlier.hidden = !preview.error;
 		earlier.textContent = preview.error ? "History unavailable — retry" : "";
 	}
+	const resumeStatus = document.querySelector<HTMLElement>(".resume-panel .resume-status");
+	if (resumeStatus && preview.resolution === "conflict") resumeStatus.textContent = preview.source ? `Continue using the copy on ${preview.source}. This choice becomes the conversation’s compute owner.` : "Choose a source above before continuing.";
 	const adopt = document.getElementById("continue-codex") as HTMLButtonElement | null;
 	if (adopt) {
-		adopt.disabled = !!app.adoptRequestId || app.connection !== "online";
+		adopt.disabled = !!app.adoptRequestId || app.connection !== "online" || !historyCanContinue(preview, preview.source);
 		adopt.setAttribute("aria-busy", String(!!app.adoptRequestId));
-		adopt.textContent = app.adoptRequestId ? "Opening…" : "Continue this conversation";
+		adopt.textContent = app.adoptRequestId ? "Opening…" : preview.resolution === "browse-only" ? "Browse only" : "Continue this conversation";
 	}
 	let error = document.getElementById("preview-error");
 	if (preview.error) {
@@ -1546,27 +1667,52 @@ function paintPreviewControls(app: App): void {
 	} else error?.remove();
 }
 
+const recentRowMarkup = new WeakMap<Element, string>();
+
+/** Keep unchanged controls mounted across pushes, including the open menu's anchor. */
+function updateRecentRows(list: HTMLElement, rows: Map<string, string>): void {
+	const existing = new Map<string, Element>();
+	for (const element of [...list.children]) {
+		const id = (element as HTMLElement).dataset.recentId ?? "";
+		if (rows.has(id)) existing.set(id, element);
+		else element.remove();
+	}
+	const template = document.createElement("template");
+	let previous: Element | undefined;
+	for (const [id, html] of rows) {
+		let row = existing.get(id);
+		if (!row || recentRowMarkup.get(row) !== html) {
+			template.innerHTML = html;
+			const fresh = template.content.firstElementChild as HTMLElement;
+			fresh.dataset.recentId = id;
+			row?.replaceWith(fresh);
+			row = fresh;
+			recentRowMarkup.set(row, html);
+		}
+		const expected = previous ? previous.nextElementSibling : list.firstElementChild;
+		if (row !== expected) list.insertBefore(row, expected);
+		previous = row;
+	}
+	refreshOpenSessionMenu?.();
+}
+
 function paintList(app: App): void {
 	const list = document.getElementById("list");
 	if (!list) return;
-	closeSessionMenu();
+	if (list.hidden || document.getElementById("list-region")?.inert) {
+		app.recentsDirty = true;
+		return;
+	}
+	app.recentsDirty = false;
 	// One chronological forest: disconnected and history-only sessions remain
 	// reachable in place, without a separate History heading.
-	const filtered = filterSessions(app.sessions, app.query, app.agentFilter, app.hostFilter);
+	const filtered = filterSessions(app.sessions, "", app.agentFilter, app.hostFilter);
 	if (filtered.length === 0) {
-		list.innerHTML = `<p class="empty">${app.sessions.length ? "No chats match these filters." : "Your conversations will appear here."}</p>`;
+		updateRecentRows(list, new Map([["", `<p class="empty">${app.sessions.length ? "No chats match these filters." : "Your conversations will appear here."}</p>`]]));
 		return;
 	}
 	const rows = visibleForest(filtered, app.expandedSessionTrees);
-	// A root is dated by the same subtree activity used to order the forest.
-	const rootDates = new Map<string, number>();
-	let rootId = "";
-	for (const row of rows) {
-		if (row.depth === 0) rootId = row.session.sessionId;
-		rootDates.set(rootId, Math.max(rootDates.get(rootId) ?? 0, row.session.lastActivity, ...row.hidden.map((session) => session.lastActivity)));
-	}
-	let group = "";
-	list.innerHTML = rows
+	const markup = rows
 		.map(({ session, depth, childCount, hidden }) => {
 			const signal = sessionSignal(app, session);
 			const buried = hiddenSignal(app, hidden);
@@ -1578,22 +1724,19 @@ function paintList(app: App): void {
 			const current = session.sessionId === app.current;
 			const expanded = childCount > 0 && app.expandedSessionTrees.has(session.sessionId);
 			const title = session.title ?? session.cwd;
-			const day = dateGroup(rootDates.get(session.sessionId) ?? session.lastActivity);
-			const heading = depth === 0 && day !== group ? `${group ? "</div></section>" : ""}${dateSection(app, "recent", day)}` : "";
-			if (depth === 0) group = day;
 			// `detail` is the only place a queue position or a failure reason is
 			// ever written down; a row without it cannot tell dead from dormant.
 			const detail = signal.kind === "none" ? undefined : session.detail;
 			const disclosureLabel = `${expanded ? "Hide" : "Show"} ${childCount} child session${childCount === 1 ? "" : "s"}${buried ? `, ${buried.label} inside` : ""}`;
-			return `${heading}
+			return [session.sessionId, `
 				<div class="session-entry${depth ? " child" : ""}${childCount ? " has-children" : ""}${unread ? " is-unread" : ""}${current ? " current" : ""}" style="--depth:${depth}">
 					<button class="session session-open${current ? " current" : ""}" data-id="${escapeAttr(session.sessionId)}" type="button"
-						aria-label="${escapeAttr([title, signal.label, watchNote].filter(Boolean).join(", "))}" title="${escapeAttr([title, session.targetCluster ?? session.host, session.agent, relativeTime(session.lastActivity), detail, watchNote].filter(Boolean).join(" · "))}"${current ? ' aria-current="true"' : ""}>
+						aria-label="${escapeAttr([title, signal.label, watchNote].filter(Boolean).join(", "))}" title="${escapeAttr([title, session.publicHost ?? session.targetCluster ?? session.host, session.agent, relativeTime(session.lastActivity), detail, watchNote].filter(Boolean).join(" · "))}"${current ? ' aria-current="true"' : ""}>
 						<span class="status-dot status-${signal.kind}" aria-hidden="true"></span>
 						<span class="session-copy">
 							<span class="session-title${session.title ? "" : " as-path"}" title="${escapeAttr(title)}">${escapeAttr(title)}</span>
 							<span class="session-meta">
-								<span>${escapeAttr(session.targetCluster ?? session.host)}</span>
+								<span>${escapeAttr(session.publicHost ?? session.targetCluster ?? session.host)}</span>
 								${session.agent ? `<span>${escapeAttr(agentLabel(session.agent))}</span>` : ""}
 								${signal.kind === "failed" ? '<span class="session-detail state-dead">Failed</span>' : ""}
 								${watching ? `<span class="session-watching">${icon("watches")}${watching}</span>` : ""}
@@ -1602,27 +1745,13 @@ function paintList(app: App): void {
 					</button>
 					${childCount ? `<button class="session-disclosure${expanded ? " expanded" : ""}${buried ? ` has-signal signal-${buried.kind}` : ""}" data-tree="${escapeAttr(session.sessionId)}" type="button" aria-expanded="${expanded}" aria-label="${escapeAttr(disclosureLabel)}" title="${escapeAttr(disclosureLabel)}"></button>` : ""}
 					<button class="session-menu-trigger" data-session-menu="${escapeAttr(session.sessionId)}" type="button" aria-label="More actions for ${escapeAttr(title)}" aria-haspopup="menu" title="More actions"></button>
-				</div>`;
-		})
-		.join("") + (group ? "</div></section>" : "");
-
-	for (const el of list.querySelectorAll<HTMLElement>(".session-open")) {
-		el.addEventListener("click", () => openSession(app, el.dataset.id as string));
-	}
-	for (const el of list.querySelectorAll<HTMLElement>(".session-disclosure")) {
-		el.addEventListener("click", () => {
-			const sessionId = el.dataset.tree as string;
-			if (!app.expandedSessionTrees.delete(sessionId)) app.expandedSessionTrees.add(sessionId);
-			storeStringSet(EXPANDED_TREES_KEY, app.expandedSessionTrees);
-			paintList(app);
+				</div>`] as const;
 		});
-	}
-	for (const el of list.querySelectorAll<HTMLButtonElement>(".session-menu-trigger")) {
-		el.addEventListener("click", () => openSessionMenu(app, el, el.dataset.sessionMenu as string));
-	}
+	updateRecentRows(list, new Map(markup));
 }
 
 let closeOpenMenu: (() => void) | undefined;
+let refreshOpenSessionMenu: (() => void) | undefined;
 
 function closeSessionMenu(): void {
 	closeOpenMenu?.();
@@ -1638,32 +1767,46 @@ function closeSessionMenu(): void {
  * the same shape. That is also why the host picker is not a `<select>`: a native
  * one draws OS chrome the rest of the app cannot match.
  */
-function openAnchoredMenu(anchor: HTMLElement, ariaLabel: string, items: string, align: "start" | "end" = "end", className = ""): { menu: HTMLElement; close: () => void } {
+function openAnchoredMenu(anchor: HTMLElement, ariaLabel: string, items: string, align: "start" | "end" = "end", className = "", role: "menu" | "dialog" = "menu"): { menu: HTMLElement; close: () => void; position: () => void } {
 	closeSessionMenu();
 	const layer = document.createElement("div");
 	layer.className = "session-menu-layer";
 	// The class goes in with the markup, not after: the menu is measured below
 	// to place it, and a class that changes its width must already apply.
-	layer.innerHTML = `<div class="session-context-menu${className ? ` ${className}` : ""}" role="menu" aria-label="${escapeAttr(ariaLabel)}">${items}</div>`;
+	layer.innerHTML = `<div class="session-context-menu${className ? ` ${className}` : ""}" role="${role}" aria-label="${escapeAttr(ariaLabel)}">${items}</div>`;
 	document.body.appendChild(layer);
 
 	const menu = layer.firstElementChild as HTMLElement;
-	const anchorRect = anchor.getBoundingClientRect();
-	const menuRect = menu.getBoundingClientRect();
-	const margin = 8;
-	// Hang from the edge the trigger sits on, so the menu grows into the room
-	// there is: a ⋯ at the right of a row opens leftwards, and a host button at
-	// the left of the bar opens rightwards. Getting this backwards put the host
-	// menu over the rail, pointing away from the thing it belonged to.
-	const preferred = align === "start" ? anchorRect.left : anchorRect.right - menuRect.width;
-	const left = Math.max(margin, Math.min(preferred, window.innerWidth - menuRect.width - margin));
-	let top = anchorRect.bottom + 4;
-	if (top + menuRect.height > window.innerHeight - margin) top = Math.max(margin, anchorRect.top - menuRect.height - 4);
-	menu.style.left = `${Math.round(left)}px`;
-	menu.style.top = `${Math.round(top)}px`;
+	const position = (): void => {
+		const anchorRect = anchor.getBoundingClientRect();
+		const menuRect = menu.getBoundingClientRect();
+		const margin = 8;
+		// Hang from the edge the trigger sits on, so the menu grows into the room
+		// there is: a ⋯ at the right of a row opens leftwards, and a host button at
+		// the left of the bar opens rightwards. Getting this backwards put the host
+		// menu over the rail, pointing away from the thing it belonged to.
+		const preferred = align === "start" ? anchorRect.left : anchorRect.right - menuRect.width;
+		const left = Math.max(margin, Math.min(preferred, window.innerWidth - menuRect.width - margin));
+		let top = anchorRect.bottom + 4;
+		if (top + menuRect.height > window.innerHeight - margin) top = Math.max(margin, anchorRect.top - menuRect.height - 4);
+		menu.style.left = `${Math.round(left)}px`;
+		menu.style.top = `${Math.round(top)}px`;
+	};
+	position();
+	const sizeObserver = new ResizeObserver(position);
+	sizeObserver.observe(menu);
 
 	const onKeyDown = (event: KeyboardEvent): void => {
 		if (event.key === "Escape") { close(); anchor.focus({ preventScroll: true }); }
+		if (role === "dialog") {
+			if (event.key === "Tab") {
+				const fields = [...menu.querySelectorAll<HTMLElement>("button:not([disabled]), select:not([disabled])")];
+				const at = fields.indexOf(document.activeElement as HTMLElement);
+				event.preventDefault();
+				fields[(at + (event.shiftKey ? -1 : 1) + fields.length) % fields.length]?.focus();
+			}
+			return;
+		}
 		if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
 			event.preventDefault();
 			const items = [...menu.querySelectorAll<HTMLButtonElement>("button:not([disabled])")];
@@ -1678,12 +1821,17 @@ function openAnchoredMenu(anchor: HTMLElement, ariaLabel: string, items: string,
 	// about — and acting on it would act on the wrong one. Dismissing is the only
 	// honest answer; the alternative is re-anchoring to a row that may have left
 	// the screen entirely.
-	const close = (): void => {
+	const close = (event?: Event): void => {
+		if (event?.type === "scroll" && event.target instanceof Node && menu.contains(event.target)) return;
+		sizeObserver.disconnect();
 		layer.remove();
 		window.removeEventListener("keydown", onKeyDown);
 		window.removeEventListener("resize", close);
 		window.removeEventListener("scroll", close, true);
-		if (closeOpenMenu === close) closeOpenMenu = undefined;
+		if (closeOpenMenu === close) {
+			closeOpenMenu = undefined;
+			refreshOpenSessionMenu = undefined;
+		}
 	};
 	closeOpenMenu = close;
 	window.addEventListener("keydown", onKeyDown);
@@ -1693,7 +1841,7 @@ function openAnchoredMenu(anchor: HTMLElement, ariaLabel: string, items: string,
 	layer.addEventListener("click", (event) => {
 		if (event.target === layer) close();
 	});
-	return { menu, close };
+	return { menu, close, position };
 }
 
 /** Called once a menu's items are wired, so opening it cannot dismiss itself. */
@@ -1742,20 +1890,29 @@ function openSessionMenu(app: App, anchor: HTMLButtonElement, sessionId: string)
 	// meaningless for a session that is already history, and it must not
 	// interrupt a turn — stopping mid-answer is what the composer's Stop is for.
 	const historyOnly = isHistorySession(session);
-	const archiveHint = session.busy ? "Stop the current answer before archiving" : "Stop the agent, keep the transcript";
-	const { menu, close } = openAnchoredMenu(anchor, `Actions for ${title}`, `
-		<p class="session-menu-info">${escapeAttr([session.targetCluster ?? session.host, agentLabel(session.agent ?? "Agent"), relativeTime(session.lastActivity), session.detail].filter(Boolean).join(" · "))}</p>
+	const archiveHint = session.native ? "Detach from the shared thread; terminal work continues" : session.busy ? "Stop the current answer before archiving" : "Stop the agent, keep the transcript";
+	const { menu, close, position } = openAnchoredMenu(anchor, `Actions for ${title}`, `
+		<p class="session-menu-info">${escapeAttr([session.publicHost ?? session.targetCluster ?? session.host, agentLabel(session.agent ?? "Agent"), relativeTime(session.lastActivity), session.detail].filter(Boolean).join(" · "))}</p>
 		<button type="button" role="menuitem" data-session-action="rename">Rename</button>
-		${historyOnly ? "" : `<button type="button" role="menuitem" data-session-action="archive" title="${escapeAttr(archiveHint)}" ${session.busy ? "disabled" : ""}>Archive</button>`}
-		<button class="danger" type="button" role="menuitem" data-session-action="delete">Delete</button>`);
+		${historyOnly ? "" : `<button type="button" role="menuitem" data-session-action="archive" title="${escapeAttr(archiveHint)}" ${session.busy && !session.native ? "disabled" : ""}>${session.native ? "Archive attachment" : "Archive"}</button>`}
+		<button class="danger" type="button" role="menuitem" data-session-action="delete">${session.native ? "Remove from Remote Agent" : "Delete"}</button>`);
+	refreshOpenSessionMenu = () => {
+		const current = app.sessions.find(candidate => candidate.sessionId === sessionId);
+		const list = anchor.closest("#list")?.getBoundingClientRect();
+		const button = anchor.getBoundingClientRect();
+		if (!list || button.bottom <= list.top || button.top >= list.bottom || !current ||
+			!!session.native !== !!current.native || historyOnly !== isHistorySession(current)) close();
+		else position();
+	};
 
 	menu.querySelector<HTMLButtonElement>('[data-session-action="rename"]')?.addEventListener("click", () => {
 		close();
 		const raw = window.prompt("Rename session", title);
 		if (raw === null) return;
 		const next = sessionTitleFrom(raw);
-		if (!next || next === session.title) return;
-		session.title = next;
+		const current = app.sessions.find(candidate => candidate.sessionId === sessionId);
+		if (!current || !next || next === current.title) return;
+		current.title = next;
 		app.transport.send({ type: "rename", sessionId, title: next });
 		paintSectionList(app);
 		if (app.current === sessionId) {
@@ -1765,13 +1922,15 @@ function openSessionMenu(app: App, anchor: HTMLButtonElement, sessionId: string)
 	});
 	menu.querySelector<HTMLButtonElement>('[data-session-action="archive"]')?.addEventListener("click", () => {
 		close();
-		if (!confirm(`Archive \u201c${title}\u201d?\n\nIts agent is stopped, but the transcript stays in this list and can be resumed later.`)) return;
+		if (!confirm(session.native ? `Archive “${title}”?\n\nThe phone detaches. The native Codex thread and any active terminal work continue.` : `Archive \u201c${title}\u201d?\n\nIts agent is stopped, but the transcript stays in this list and can be resumed later.`)) return;
 		// Optimistic: the hub has to talk to the host before the roster catches
 		// up, and a row that keeps claiming to be running until it does reads as
 		// a tap that did nothing.
-		session.state = "archived";
-		session.detail = "history only";
-		session.busy = false;
+		const current = app.sessions.find(candidate => candidate.sessionId === sessionId);
+		if (!current || isHistorySession(current) || (current.busy && !current.native)) return;
+		current.state = "archived";
+		current.detail = "history only";
+		current.busy = false;
 		app.transport.send({ type: "archive", sessionId });
 		paintSectionList(app);
 	});
@@ -1779,7 +1938,7 @@ function openSessionMenu(app: App, anchor: HTMLButtonElement, sessionId: string)
 		close();
 		const childCount = app.sessions.filter((candidate) => candidate.parentId === sessionId).length;
 		const lineage = childCount ? `\n\n${childCount} child session${childCount === 1 ? "" : "s"} will remain.` : "";
-		if (!confirm(`Delete \u201c${title}\u201d?\n\nIts transcript is erased permanently.${lineage}`)) return;
+		if (!confirm(session.native ? `Remove “${title}” from this phone?\n\nThe shared Codex thread and terminal work continue.${lineage}` : `Delete \u201c${title}\u201d?\n\nIts transcript is erased permanently.${lineage}`)) return;
 		app.transport.send({ type: "close", sessionId });
 	});
 	armMenuDismissal(menu, close);
@@ -1940,6 +2099,9 @@ function revealSessionTree(app: App, sessionId: string): void {
 function pruneDeviceState(app: App): void {
 	if (app.sessions.length === 0) return;
 	const present = new Set(app.sessions.map((session) => session.sessionId));
+	for (const sessionId of app.modelCache.keys()) {
+		if (!present.has(sessionId)) app.modelCache.delete(sessionId);
+	}
 	let read = false;
 	for (const sessionId of app.readSessions.keys()) {
 		if (!present.has(sessionId) && app.readSessions.delete(sessionId)) read = true;
@@ -1978,6 +2140,7 @@ function markSessionRead(app: App, sessionId: string, through?: number, repaint 
  * Also used to position compact picker popovers later in this file.
  */
 const FINE_POINTER = window.matchMedia("(pointer: fine)");
+const PHONE_COMPOSER = window.matchMedia("(max-width: 599px)");
 
 function isHistorySession(session: SessionSummary | undefined): boolean {
 	return session?.state === "archived" || session?.state === "dead";
@@ -2002,7 +2165,7 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 	// should not be the first thing on screen after it.
 	closeFileSheet();
 	closeFileViewer();
-	app.models = undefined;
+	app.models = app.modelCache.get(sessionId);
 	app.modelRequestId = undefined;
 	app.modelsLoading = false;
 	app.modelPending = undefined;
@@ -2013,6 +2176,7 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 	app.codexStepRequests.clear();
 
 	const summary = app.sessions.find((s) => s.sessionId === sessionId);
+ if (summary?.native?.subagent) app.transcript.hideInheritedNativeTurns(summary.native.threadId, summary.native.inheritedTurnIds);
 	revealSessionTree(app, sessionId);
 	markSessionRead(app, sessionId, undefined, false);
 	// On a wide screen the list remains mounted beside the conversation, so its
@@ -2026,6 +2190,7 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 		? {
 				host: summary.host,
 				threadId: summary.history.threadId,
+				source: summary.history.source,
 				agent: summary.history.agent ?? summary.agent,
 				entries: [],
 				through: summary.history.through,
@@ -2041,22 +2206,27 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 		<header class="topbar session-topbar">
 			${sidebarButton()}
 			<div class="title">
-				<div class="session-title">${escapeAttr(summary?.title ?? summary?.cwd ?? "Session")}</div>
-				<div class="session-subtitle">${escapeAttr(agentLabel(summary?.agent ?? "Agent"))} · ${escapeAttr(summary?.targetCluster ? `${summary.targetCluster} via ${summary.host}` : summary?.host ?? "")}${summary?.cwd ? ` · ${escapeAttr(summary.cwd)}` : ""}</div>
-				<details class="session-status" id="session-status">
-					<summary><span id="session-status-label" role="status"></span><span aria-hidden="true">·</span><span class="status-disclosure">Details ${sectionChevron()}</span></summary>
-					<div class="session-status-body">
-						<ol class="connection-events" id="session-connection-events" aria-label="Recent connection events"></ol>
-						<div class="session-status-footer">
-							<button class="status-log-button" id="view-session-log" type="button" aria-haspopup="dialog" aria-controls="session-log-dialog">View full log</button>
-							<div class="session-id-row"><code id="session-id" title="${escapeAttr(sessionId)}" aria-label="Session ID: ${escapeAttr(sessionId)}">${escapeAttr(sessionId.slice(0, 8))}…${escapeAttr(sessionId.slice(-4))}</code><button class="icon copy-session-id" id="copy-session-id" type="button" aria-label="Copy session ID" title="Copy session ID">${icon("copy")}</button><span class="copy-feedback" id="session-copy-feedback" role="status"></span></div>
-						</div>
-					</div>
-				</details>
+				<div class="session-heading"><button class="connection-button" id="connection-button" type="button" popovertarget="session-status" aria-label="Connection details" title="Connection details" aria-expanded="false">${cableIcon(false)}</button><div class="session-title">${escapeAttr(summary?.title ?? summary?.cwd ?? "Session")}</div></div>
+				<div class="session-subtitle">${escapeAttr(agentLabel(summary?.agent ?? "Agent"))} · ${escapeAttr(summary?.publicHost ?? (summary?.targetCluster ? `${summary.targetCluster} via ${summary.host}` : summary?.host ?? ""))}${summary?.native?.node ? ` · ${escapeAttr(summary.native.node)}` : ""}${summary?.cwd ? ` · ${escapeAttr(summary.cwd)}` : ""}</div>
+
 			</div>
+			<button class="top-action session-account" id="pi-account-chip" type="button" aria-label="Choose account" aria-haspopup="dialog" hidden>${icon("account")}<span></span></button>
 			<button class="top-action watch-marker" id="session-watches" type="button" hidden>${icon("watches")}<span></span></button>
 		</header>
 		${parent ? `<button class="lineage" data-session="${escapeAttr(parent.sessionId)}">⟡ spawned by <span>${escapeAttr(parent.title ?? parent.cwd)}</span> ›</button>` : ""}
+		<section class="session-status" id="session-status" popover="auto" aria-label="Session connection">
+            <div class="connection-popover-heading"><span id="session-status-label" role="status"></span><button class="icon" type="button" popovertarget="session-status" popovertargetaction="hide" aria-label="Close connection details">×</button></div>
+            <p class="connection-destination" id="connection-destination"></p>
+            <div class="session-status-body">
+                <div class="connection-section-label">RECENT CONNECTION EVENTS</div>
+                <ol class="connection-events" id="session-connection-events" aria-label="Recent connection events"></ol>
+                <details class="connection-technical" id="connection-technical"><summary>Technical details ${sectionChevron()}</summary><div class="native-details" id="native-details" hidden></div></details>
+                <div class="session-status-footer">
+                    <button class="status-log-button" id="view-session-log" type="button" aria-haspopup="dialog" aria-controls="session-log-dialog">View full log <span aria-hidden="true">↗</span></button>
+                    <div class="session-id-row"><code id="session-id" title="${escapeAttr(sessionId)}" aria-label="Session ID: ${escapeAttr(sessionId)}">${escapeAttr(sessionId.slice(0, 8))}…${escapeAttr(sessionId.slice(-4))}</code><button class="icon copy-session-id" id="copy-session-id" type="button" aria-label="Copy session ID" title="Copy session ID">${icon("copy")}</button><span class="copy-feedback" id="session-copy-feedback" role="status"></span></div>
+                </div>
+            </div>
+        </section>
 		<dialog class="session-log-dialog" id="session-log-dialog" aria-labelledby="session-log-title" aria-describedby="session-log-hint">
 			<header><h2 id="session-log-title">Connection log</h2><button class="icon" id="close-session-log" type="button" aria-label="Close connection log" autofocus>×</button></header>
 			<p id="session-log-hint">Connection events from the loaded conversation history.</p>
@@ -2066,8 +2236,10 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 			<button id="session-earlier" type="button" hidden></button>
 			${summary?.history ? `<button id="inline-earlier" type="button" hidden></button>` : ""}
 		</div>
-		<div class="transcript" id="transcript"></div>
-		<div class="composer" id="session-composer"></div>`;
+		<div class="conversation-body">
+			<div class="transcript" id="transcript" tabindex="-1"><div class="native-panel" id="native-panel" hidden></div><div class="delivery-panel" id="delivery-panel" hidden></div></div>
+			<div class="composer" id="session-composer"></div>
+		</div>`;
 	document.getElementById("session-watches")?.addEventListener("click", () => app.watches?.open(sessionId));
 	paintSessionWatches(app);
 	// Expansion belongs to the conversation, not to this visit of it. The set is
@@ -2092,8 +2264,15 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 	});
 	// A fresh mount of the transcript starts at the newest output and following
 	// it; the previous element is gone, and so are its listeners.
-	app.follow?.dispose();
-	app.follow = new FollowBottom(transcriptElement);
+	const footer = document.getElementById("session-composer")!;
+	installHistoryPaging(app, transcriptElement, footer);
+	footer.addEventListener("focusout", () => requestAnimationFrame(() => {
+		const form = footer.querySelector("form[data-editing]");
+		// A drag through the transcript should finish before a tap collapses the editor.
+		if (!form || !footer.isConnected || footer.contains(document.activeElement) || app.sheet || app.follow?.pointerHeld) return;
+		form.removeAttribute("data-editing");
+		updateControls(app);
+	}));
 	// The opening tail is already on its way, and has room for its progress.
 	paintOlderSlot(app);
 	document.getElementById("copy-session-id")?.addEventListener("click", async (event) => {
@@ -2119,8 +2298,23 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 			if (feedback) feedback.textContent = "Select to copy";
 		}
 	});
+ const connectionButton = document.getElementById("connection-button")!;
+ const connectionPopover = document.getElementById("session-status")!;
+
+ connectionPopover.addEventListener("toggle", () => {
+  const open = connectionPopover.matches(":popover-open");
+  connectionButton.setAttribute("aria-expanded", String(open));
+  if (open) positionConnectionPopover();
+ });
+
 	const logDialog = document.getElementById("session-log-dialog") as HTMLDialogElement;
 	document.getElementById("view-session-log")?.addEventListener("click", () => logDialog.showModal());
+ logDialog.addEventListener("close", () => {
+  if (!connectionPopover.isConnected) return;
+  connectionPopover.showPopover();
+  positionConnectionPopover();
+  document.getElementById("view-session-log")?.focus();
+ });
 	document.getElementById("close-session-log")?.addEventListener("click", () => logDialog.close());
 	logDialog.addEventListener("keydown", (event) => {
 		if (event.key !== "Tab") return;
@@ -2147,8 +2341,6 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 	// The only thing this control is now: the way back from a failed read, which
 	// the scroll gesture deliberately will not spend itself on.
 	document.getElementById("session-earlier")?.addEventListener("click", () => requestSessionHistory(app));
-	installHistoryPaging(app, transcriptElement);
-
 	// Jump to the parent, and to a session this one started. Both are ordinary
 	// sessions, so both are just openSession — the lineage is navigation, not a
 	// different kind of thing.
@@ -2156,6 +2348,14 @@ function openSession(app: App, sessionId: string, backTo: "sessions" | "codex" =
 		openSession(app, (ev.currentTarget as HTMLElement).dataset.session as string);
 	});
 	document.getElementById("transcript")?.addEventListener("click", (ev) => {
+		if (PHONE_COMPOSER.matches) {
+			const form = document.querySelector("#composer[data-editing]");
+			if (form) {
+				if (document.activeElement instanceof HTMLElement && form.contains(document.activeElement)) document.activeElement.blur();
+				form.removeAttribute("data-editing");
+				updateControls(app);
+			}
+		}
 		const action = (ev.target as HTMLElement).closest<HTMLElement>(".related-action");
 		if (action) {
 			ev.preventDefault();
@@ -2223,15 +2423,19 @@ function paintSessionComposer(app: App): void {
 	if (!footer || !session || !sessionId || app.screen !== "session") return;
 	const attempt = app.resumeAttempts.get(sessionId);
 	const historyOnly = isHistorySession(session) || !!attempt;
-	const mode = historyOnly ? "history" : "live";
+	const readOnly = nativeReadOnlyReason(session.native);
+	const mode = readOnly ? historyOnly ? "readonly-history" : "readonly" : historyOnly ? "history" : "live";
 	const transcript = document.getElementById("transcript");
 	const scrollTop = transcript?.scrollTop ?? 0;
 	if (footer.dataset.mode !== mode) {
+		if (app.sheet) closeSheet(app, false);
 		const draft = footer.querySelector<HTMLTextAreaElement>("#input")?.value ?? footer.dataset.draft ?? "";
 		footer.dataset.draft = draft;
 		footer.dataset.mode = mode;
 		footer.classList.toggle("history-actions", historyOnly);
-		footer.innerHTML = historyOnly
+		footer.innerHTML = readOnly
+   ? `<div class="resume-panel"><p role="status" id="subagent-readonly"></p>${historyOnly ? '<button class="primary resume-button" id="resume" type="button">Reconnect view</button><p class="resume-error" id="resume-error" role="alert" hidden></p>' : ''}</div>`
+   : historyOnly
 			? `<div class="resume-panel">
 				<p class="resume-status resume-status-row" id="resume-status" role="status"></p>
 				${composerControls()}
@@ -2239,11 +2443,25 @@ function paintSessionComposer(app: App): void {
 				<p class="resume-error" id="resume-error" role="alert" hidden></p>
 			</div>`
 			: `<form class="composer-box" id="composer">
-				<textarea id="input" rows="1" placeholder="Message the agent…" autocapitalize="sentences" enterkeyhint="send"></textarea>
-				${composerControls(`<button class="primary send" id="send" type="submit" aria-label="Send">↑</button>`)}
+				<textarea id="input" rows="1" aria-label="Message the agent" placeholder="Message the agent" autocapitalize="sentences" enterkeyhint="enter"></textarea>
+				<label for="input" class="draft-preview" aria-hidden="true"></label>
+				${composerControls()}
+				${contextRingMarkup()}
+				<button class="primary send" id="send" type="submit" aria-label="Send">↑</button>
 			</form>`;
-		document.getElementById("model")?.addEventListener("click", () => openSheet(app, "model"));
-		document.getElementById("reasoning")?.addEventListener("click", () => openSheet(app, "reasoning"));
+		footer.insertAdjacentHTML("afterbegin", `<button type="button" class="jump-latest" aria-label="Jump to latest" title="Jump to latest" aria-controls="transcript">${icon("arrow-down")}</button>`);
+		const jump = footer.querySelector<HTMLButtonElement>(".jump-latest")!;
+		jump.addEventListener("pointerdown", (event) => event.preventDefault());
+		jump.addEventListener("click", () => {
+			if (document.activeElement === jump) {
+				const destination = footer.querySelector<HTMLTextAreaElement>("form[data-editing] textarea") ?? transcript;
+				destination?.focus({ preventScroll: true });
+			}
+			app.follow?.jumpToLatest();
+		});
+		for (const kind of ["model", "reasoning"] as const) {
+			document.getElementById(kind)?.addEventListener("click", () => openSheet(app, kind));
+		}
 		document.getElementById("resume")?.addEventListener("click", () => {
 			const pending = app.resumeAttempts.get(sessionId);
 			if (app.connection !== "online" || (pending && !pending.error)) return;
@@ -2252,18 +2470,36 @@ function paintSessionComposer(app: App): void {
 			app.transport.send({ type: "resume", sessionId });
 		});
 		bindSessionComposer(app, sessionId);
+		bindContextRing(footer);
 		paintComposerControls(app);
 		const input = document.getElementById("input") as HTMLTextAreaElement | null;
 		if (input) { input.value = draft; autoGrow(input); }
-		if (!historyOnly && usingKeyboard()) document.getElementById("input")?.focus({ preventScroll: true });
+		if (!historyOnly && usingKeyboard() && !PHONE_COMPOSER.matches) input?.focus({ preventScroll: true });
 	}
+	if (readOnly) {
+  const explanation = document.getElementById("subagent-readonly");
+  if (explanation) explanation.textContent = readOnly;
+  const reconnect = document.getElementById("resume") as HTMLButtonElement | null;
+  if (reconnect) {
+   const pending = !!attempt && !attempt.error;
+   reconnect.disabled = pending || app.connection !== "online";
+   reconnect.setAttribute("aria-busy", String(pending));
+   reconnect.textContent = pending ? "Reconnecting view…" : "Reconnect view";
+   const error = document.getElementById("resume-error");
+   if (error) { error.hidden = !attempt?.error; error.textContent = attempt?.error ?? ""; }
+  }
+  return;
+ }
+	paintContextRing(footer, session.contextUsage, app.connection === "online");
 	if (historyOnly) {
 		const pending = !!attempt && !attempt.error;
 		const button = document.getElementById("resume") as HTMLButtonElement;
 		button.disabled = pending || app.connection !== "online" || !!app.modelPending || !!app.reasoningPending;
 		button.setAttribute("aria-busy", String(pending));
 		button.textContent = pending ? "Resuming…" : attempt?.error ? "Retry resume" : "Resume session";
-		for (const id of ["model", "reasoning"]) (document.getElementById(id) as HTMLButtonElement).disabled = pending;
+		for (const trigger of footer.querySelectorAll<HTMLButtonElement>(".composer-controls .chip")) {
+			trigger.disabled = pending;
+		}
 		const status = document.getElementById("resume-status")!;
 		const ended = sessionEndStatus(session.detail ?? "");
 		status.textContent = app.connection !== "online" ? "Waiting for your connection…"
@@ -2276,7 +2512,7 @@ function paintSessionComposer(app: App): void {
 		error.textContent = attempt?.error ?? "";
 	}
 	// A footer changing height must not move the message the reader is on.
-	if (transcript) {
+	if (transcript && transcript.scrollTop !== scrollTop) {
 		transcript.scrollTop = scrollTop;
 		app.follow?.settle();
 	}
@@ -2292,7 +2528,7 @@ function updateResumeAttempt(app: App, session: SessionSummary, seq: number): vo
 function bindSessionComposer(app: App, sessionId: string): void {
 	document.getElementById("send")?.addEventListener("click", (event) => {
 		const button = event.currentTarget as HTMLButtonElement;
-		if (button.dataset.mode !== "stop") return;
+		if (nativeReadOnlyReason(app.sessions.find(session => session.sessionId === sessionId)?.native) || button.dataset.mode !== "stop") return;
 		event.preventDefault();
 		app.transport.send({ type: "abort", sessionId });
 		app.transcript.notice("Stopping…", "info");
@@ -2301,10 +2537,35 @@ function bindSessionComposer(app: App, sessionId: string): void {
 	});
 	const input = document.getElementById("input") as HTMLTextAreaElement | null;
 	const form = document.getElementById("composer") as HTMLFormElement | null;
-	form?.addEventListener("submit", (ev) => {
+	if (!input || !form) return;
+	form.querySelector(".draft-preview")?.addEventListener("click", (event) => {
+		// Focus from the tap itself so the keyboard opens without revealing the
+		// collapsed field by scrolling its ancestors.
+		event.preventDefault();
+		input.focus({ preventScroll: true });
+	});
+	input.addEventListener("focus", () => {
+		form.setAttribute("data-editing", "");
+		autoGrow(input);
+		updateControls(app);
+	});
+	form.addEventListener("pointerdown", (event) => {
+		const button = (event.target as Element).closest("button");
+		if (!button || !form.hasAttribute("data-editing")) return;
+		if (document.activeElement === input && (event.pointerType === "touch" || PHONE_COMPOSER.matches)) {
+			// Blurring here can close the keyboard and move Send before click.
+			// Keep the field focused and let the completed tap activate the button.
+			event.preventDefault();
+		} else if (PHONE_COMPOSER.matches) {
+			// Safari can leave focus outside the footer when tapping between controls.
+			button.focus({ preventScroll: true });
+		}
+	});
+	form.addEventListener("submit", (ev) => {
 		ev.preventDefault();
-		const message = input?.value.trim() ?? "";
-		if (!message || !input) return;
+		if (app.sessions.find(session => session.sessionId === sessionId)?.native?.handoff || nativeReadOnlyReason(app.sessions.find(session => session.sessionId === sessionId)?.native)) return;
+		const message = input.value.trim();
+		if (!message) return;
 		const requestId = nextHistoryRequest(app, `prompt:${sessionId}`);
 		app.outbox.add(requestId, sessionId, message);
 		app.turn = { sentAt: Date.now() };
@@ -2313,42 +2574,18 @@ function bindSessionComposer(app: App, sessionId: string): void {
 		autoGrow(input);
 		// Show it at once. The hub logs the same prompt so it survives replay;
 		// echoLocal remembers this one so the echo is not rendered twice.
-		app.transcript.echoLocal(message);
+		app.transcript.echoLocal(message, requestId);
 		app.pendingForce = true;
 		paint(app);
 	});
-	/**
-	 * Make the send key send.
-	 *
-	 * The textarea has always declared `enterkeyhint="send"`, so iOS and
-	 * Android both draw a key labelled Send — and nothing was listening, so it
-	 * inserted a newline instead. The keyboard was making a promise the app did
-	 * not keep. On a desktop it was worse: there was no way to send at all
-	 * short of pointing at the button.
-	 *
-	 * Plain Enter sends on BOTH pointer types, and that is not an oversight
-	 * about phones. A soft keyboard showing "Send" has no newline key left to
-	 * offer — the hint replaces the return key rather than sitting beside it —
-	 * so a rule that made Enter a newline on touch would leave that key doing
-	 * nothing at all, which is the bug this is fixing.
-	 *
-	 * Shift+Enter is the newline, and is reachable only from a hardware
-	 * keyboard. On a phone a multi-line prompt therefore has to be dictated or
-	 * pasted; the composer still grows to fit it. If that trade is wrong, the
-	 * lever is `enterkeyhint` in the markup above — set it to "enter" and let
-	 * the ↑ button be the only way to send.
-	 */
-	input?.addEventListener("keydown", (ev) => {
-		// `isComposing` is the IME guard: mid-composition Enter commits a
-		// candidate word and is not a decision to send anything.
-		if (ev.key !== "Enter" || ev.isComposing || ev.shiftKey) return;
+	input.addEventListener("keydown", (ev) => {
+		// On touch devices Return edits the draft. A desktop keyboard keeps
+		// Enter to send and Shift+Enter for a newline.
+		if (ev.key !== "Enter" || !usingKeyboard() || ev.shiftKey || ev.isComposing || ev.keyCode === 229) return;
 		ev.preventDefault();
-		// Through the form, not around it: submit is where the outbox entry, the
-		// local echo and the turn timer are wired, and a second path into
-		// sending would have to keep all three in step forever.
-		form?.requestSubmit();
+		form.requestSubmit();
 	});
-	input?.addEventListener("input", () => {
+	input.addEventListener("input", () => {
 		autoGrow(input);
 		updateControls(app);
 	});
@@ -2482,18 +2719,14 @@ const SESSION_HISTORY_PREFETCH_PX = 640;
  * reader is pinned at `scrollTop` 0 with nothing left for a scroll event to
  * report. The wheel and the finger still say which way they meant to go.
  */
-function installHistoryPaging(app: App, transcript: HTMLElement): void {
-	let lastTop = transcript.scrollTop;
+function installHistoryPaging(app: App, transcript: HTMLElement, composer?: HTMLElement): void {
 	let lastTouch: number | undefined;
 	const pull = (): void => maybeRequestOpenHistory(app, transcript);
-	transcript.addEventListener("scroll", () => {
-		const top = transcript.scrollTop;
-		// Only upward. A page landing scrolls the anchor DOWN by its own height
-		// to hold the reader's place, and that must not buy the next one.
-		const up = top < lastTop;
-		lastTop = top;
-		if (up) pull();
-	}, { passive: true });
+	// Pins and page-anchor restores update FollowBottom synchronously. A
+	// separate scroll listener can miss them when the browser coalesces the
+	// opening jump and the reader's first upward scroll into one event.
+	app.follow?.dispose();
+	app.follow = new FollowBottom(transcript, composer, pull);
 	transcript.addEventListener("wheel", (event) => {
 		if (event.deltaY < 0) pull();
 	}, { passive: true });
@@ -2631,6 +2864,7 @@ function requestCodexSteps(app: App, from: number, through: number): void {
 		host: history.host,
 		agent: history.agent,
 		threadId: history.threadId,
+		source: history.source,
 		from,
 		through,
 		sessionId: app.screen === "session" ? app.current : undefined,
@@ -2655,6 +2889,7 @@ function requestInlineHistory(app: App, older: boolean): void {
 		host: history.host,
 		agent: history.agent,
 		threadId: history.threadId,
+		source: history.source,
 		before: older ? history.olderCursor : undefined,
 		through: history.through,
 		sessionId: app.current,
@@ -2718,7 +2953,14 @@ function onMessage(app: App, msg: ServerMessage): void {
 			return;
 
 		case "sessions": {
+            const oldAccountSession = app.sessions.find(s => s.sessionId === app.current);
+            const newAccountSession = msg.sessions.find(s => s.sessionId === app.current);
+            const accountChanged = oldAccountSession && newAccountSession && !newAccountSession.piAccountSwitch &&
+                (oldAccountSession.piAccountSwitch || JSON.stringify(oldAccountSession.piAccounts) !== JSON.stringify(newAccountSession.piAccounts));
+            if (accountChanged && app.current) { app.modelCache.delete(app.current); app.models = undefined; }
 			app.sessions = msg.sessions;
+   if (newAccountSession?.native?.subagent && app.transcript.hideInheritedNativeTurns(newAccountSession.native.threadId, newAccountSession.native.inheritedTurnIds)) scheduleRedraw(app, false);
+            if (accountChanged) requestModels(app);
 			for (const session of msg.sessions) {
 				const attempt = app.resumeAttempts.get(session.sessionId);
 				if (attempt?.recheck) {
@@ -2762,6 +3004,8 @@ function onMessage(app: App, msg: ServerMessage): void {
 				const current = msg.sessions.find((session) => session.sessionId === app.current);
 				const heading = document.querySelector<HTMLElement>("#detail-region .topbar .session-title");
 				if (current && heading) heading.textContent = current.title ?? current.cwd;
+				const selection = selectedModel(app, app.current);
+				paintCacheNotice(current?.contextUsage, selection && splitModelSelection(selection).model, app.connection === "online");
 				paintSessionComposer(app);
 				paintComposerControls(app);
 				paintSessionStatus(app);
@@ -2949,6 +3193,9 @@ function onMessage(app: App, msg: ServerMessage): void {
 
 		case "prompt_accepted": {
 			if (msg.requestId) app.outbox.settle(msg.requestId);
+			// Native acceptance precedes the transcript echo. Keep its local
+			// presentation slot until reconciliation can replace it atomically.
+			paintNative(app);
 			if (app.turn && app.turn.ackMs === undefined) app.turn.ackMs = Date.now() - app.turn.sentAt;
 			if (msg.sessionId !== app.current) return;
 			// Sending is also a subscription operation on the hub. Reassert the
@@ -2962,6 +3209,11 @@ function onMessage(app: App, msg: ServerMessage): void {
 			app.debugSeq = Math.max(app.debugSeq ?? 0, msg.seq);
 			const eventType = (msg.event as { type?: unknown } | undefined)?.type;
 			const summary = app.sessions.find((session) => session.sessionId === msg.sessionId);
+			if (summary && typeof eventType === "string" && eventType.startsWith("native_")) {
+				summary.native = applyNativeEvent(summary.native, msg.event);
+    if (msg.sessionId === app.current && summary.native?.subagent && app.transcript.hideInheritedNativeTurns(summary.native.threadId, summary.native.inheritedTurnIds)) scheduleRedraw(app, false);
+				if (msg.sessionId === app.current) { paintSessionComposer(app); paintNative(app); }
+			}
 			// Lifecycle events replay when a conversation opens. They describe the
 			// past, while the roster/`attached.busy` describe now, so only live-edge
 			// events may change the Recents indicator.
@@ -3023,7 +3275,8 @@ function onMessage(app: App, msg: ServerMessage): void {
 		case "models": {
 			if (msg.sessionId !== app.current) return;
 			if (app.modelRequestId && msg.requestId !== app.modelRequestId) return;
-			app.modelsLoading = false;
+			app.modelsLoading = !!msg.refreshing;
+			app.modelCache.set(msg.sessionId, msg);
 			const appliedModel = app.modelPending;
 			const appliedReasoning = app.reasoningPending;
 			app.models = msg;
@@ -3047,6 +3300,14 @@ function onMessage(app: App, msg: ServerMessage): void {
 		}
 
 		case "error":
+			const failedSession = msg.sessionId === app.current ? app.sessions.find(session => session.sessionId === app.current) : undefined;
+			if (msg.requestId && failedSession?.native?.requests?.some(request => String(request.id) === msg.requestId)) {
+				failedSession.native = { ...failedSession.native, requests: failedSession.native.requests.map(request =>
+					String(request.id) === msg.requestId ? { ...request, responded: false, responseError: msg.message } : request) };
+				const panel = document.getElementById("native-panel");
+				if (panel) delete panel.dataset.signature;
+				paintNative(app);
+			}
 			if (app.creating && !msg.sessionId && !msg.requestId) {
 				app.creating = false;
 				paintHosts(app);
@@ -3055,11 +3316,28 @@ function onMessage(app: App, msg: ServerMessage): void {
 				return;
 			}
 			if (msg.requestId) {
+				if (msg.code === "delivery_unconfirmed") {
+					const uncertain = app.outbox.markUnconfirmed(msg.requestId);
+					if (uncertain && uncertain.sessionId === app.current && app.sessions.find(session => session.sessionId === uncertain.sessionId)?.native) {
+						app.transcript.rejectLocal(msg.requestId);
+						scheduleRedraw(app, false);
+					}
+					paintNative(app);
+					return;
+				}
+				const retained = app.outbox.get(msg.requestId);
+				if (retained && app.sessions.find(session => session.sessionId === retained.sessionId)?.native) {
+					app.outbox.markRejected(msg.requestId, msg.message);
+					if (retained.sessionId === app.current) { app.transcript.rejectLocal(msg.requestId); scheduleRedraw(app, false); }
+					paintNative(app);
+					return;
+				}
 				// Refused, not lost. Take it out of the outbox: re-sending something
 				// the hub has explicitly rejected would just be rejected again.
 				const prompt = app.outbox.settle(msg.requestId);
 				if (prompt) {
 					if (prompt.sessionId === app.current) {
+						app.transcript.rejectLocal(prompt.requestId);
 						const input = document.getElementById("input") as HTMLTextAreaElement | null;
 						if (input && !input.value) {
 							input.value = prompt.message;
@@ -3133,12 +3411,15 @@ function onMessage(app: App, msg: ServerMessage): void {
 			}
 			if (msg.sessionId === app.current && msg.requestId && msg.requestId === app.modelRequestId) {
 				app.modelsLoading = false;
-				// A refusal for a switch we asked for. It belongs in the sheet,
-				// which is still open over the transcript and is where the user is
-				// looking — and where they can pick something else.
+				const switchFailed = !!app.modelPending || !!app.reasoningPending;
 				app.modelPending = undefined;
 				app.reasoningPending = undefined;
-				renderSheet(app, msg.message);
+				paintComposerControls(app);
+				if (app.sheet) renderSheet(app, msg.message);
+				else if (switchFailed) {
+					app.transcript.notice(msg.message, "error");
+					scheduleRedraw(app, false);
+				}
 				return;
 			}
 			if (!msg.sessionId || msg.sessionId === app.current) {
@@ -3184,6 +3465,7 @@ function flushOutbox(app: App): void {
 	}
 	for (const entry of expired) {
 		if (entry.sessionId !== app.current) continue;
+		app.transcript.rejectLocal(entry.requestId);
 		const input = document.getElementById("input") as HTMLTextAreaElement | null;
 		if (input && !input.value) {
 			input.value = entry.message;
@@ -3208,6 +3490,7 @@ function onConnectionState(app: App, state: ConnectionState, detail?: string): v
 	app.watches?.connection(state);
 	app.connection = state;
 	if (state !== "online") app.hostStatusesCurrent = false;
+	if (state === "offline") app.modelsLoading = false;
 	paintTunnels(app);
 	if (state === "offline") {
 		for (const attempt of app.resumeAttempts.values()) if (!attempt.error) attempt.recheck = true;
@@ -3220,6 +3503,7 @@ function onConnectionState(app: App, state: ConnectionState, detail?: string): v
 		return;
 	}
 	paintSessionComposer(app);
+	renderSheet(app);
 	paintPreviewControls(app);
 	setBanner(app, detail);
 	paintSessionStatus(app);
@@ -3237,6 +3521,23 @@ function setBanner(app: App, detail?: string): void {
 	banner.className = `banner${app.connection === "offline" ? " bad" : ""}`;
 }
 
+function positionConnectionPopover(): void {
+ const popover = document.getElementById("session-status");
+ const button = document.getElementById("connection-button");
+ if (!popover?.matches(":popover-open") || !button) return;
+ const anchor = button.getBoundingClientRect();
+ const bottom = Math.max(anchor.bottom, button.closest("header")?.getBoundingClientRect().bottom ?? anchor.bottom);
+ const viewport = window.visualViewport;
+ const left = viewport?.offsetLeft ?? 0, top = viewport?.offsetTop ?? 0;
+ const width = viewport?.width ?? window.innerWidth, height = viewport?.height ?? window.innerHeight;
+ popover.style.left = `${Math.max(left + 12, Math.min(anchor.left, left + width - popover.offsetWidth - 12))}px`;
+ popover.style.top = `${bottom + 6}px`;
+ popover.style.maxHeight = `${Math.max(80, Math.min(height * .4, top + height - bottom - 18))}px`;
+}
+window.addEventListener("resize", positionConnectionPopover);
+window.visualViewport?.addEventListener("resize", positionConnectionPopover);
+window.visualViewport?.addEventListener("scroll", positionConnectionPopover);
+
 function paintSessionStatus(app: App): void {
 	const status = document.getElementById("session-status");
 	const label = document.getElementById("session-status-label");
@@ -3248,6 +3549,21 @@ function paintSessionStatus(app: App): void {
 	if (label.textContent !== current.label) label.textContent = current.label;
 	status.dataset.state = session?.state ?? "starting";
 	status.dataset.tone = current.tone;
+ const indicator = connectionIndicator(session, app.connection);
+ const button = document.getElementById("connection-button");
+ if (button) {
+  button.dataset.connection = indicator;
+  const svg = cableIcon(indicator === "connected");
+  if (button.innerHTML !== svg) button.innerHTML = svg;
+  button.setAttribute("aria-label", `${current.label}. Connection details`);
+  button.title = `${current.label} · Connection details`;
+ }
+ status.dataset.connection = indicator;
+ const destination = document.getElementById("connection-destination");
+ if (destination) destination.textContent = [session?.publicHost ?? session?.host, session?.native?.node].filter(Boolean).join(" · ");
+ const technical = document.getElementById("connection-technical");
+ if (technical) technical.hidden = !session?.native;
+
 	const details = app.transcript.connectionDetails;
 	const contents = details.length ? details.join("\n") : session?.detail || "No connection events in the loaded history.";
 	if (log.textContent !== contents) log.textContent = contents;
@@ -3336,11 +3652,69 @@ function cancelPaint(app: App): void {
 	}
 }
 
+
+function paintNative(app: App): void {
+ const session = app.sessions.find(candidate => candidate.sessionId === app.current);
+ const metadata = document.getElementById("native-details");
+ const handoff = (action: 'move' | 'retry' | 'cancel') => {
+  if (!session || nativeReadOnlyReason(session.native)) return;
+  app.transport.send({ type: "native_handoff", sessionId: session.sessionId, requestId: crypto.randomUUID(), action });
+ };
+ if (metadata) renderNativeDetails(metadata, session?.native, { busy: !!session?.busy || app.transcript.busy, handoff });
+ const root = document.getElementById("native-panel");
+ if (root) renderNativePanel(root, session?.native, {
+  handoff,
+  reply: (request, result) => { if (nativeReadOnlyReason(session?.native)) return; app.transport.send({ type: "native_reply", sessionId: session!.sessionId, requestId: request.id, generation: request.generation, turnId: request.turnId, result }); },
+  action: (action, event) => {
+   if (nativeReadOnlyReason(session?.native)) return;
+   if (action === "continue") {
+    const requestId = crypto.randomUUID();
+    app.outbox.add(requestId, session!.sessionId, "Continue.");
+    app.transport.send({type:"prompt",sessionId:session!.sessionId,requestId,message:"Continue."});
+    app.transcript.echoLocal("Continue.",requestId);
+    scheduleRedraw(app,true);
+    return;
+   }
+   app.transport.send({ type: "native_action", sessionId: session!.sessionId, action, requestId: crypto.randomUUID(), ...(event === undefined ? {} : {event}) });
+  },
+ });
+ const delivery = document.getElementById("delivery-panel");
+ if (!delivery || !app.current) return;
+ const entries = app.outbox.forSession(app.current).filter(entry => entry.deliveryUnconfirmed || entry.rejectionReason);
+ const signature = JSON.stringify([entries, !!nativeReadOnlyReason(session?.native)]);
+ if (delivery.dataset.signature === signature) return;
+ delivery.dataset.signature = signature;
+ delivery.hidden = entries.length === 0;
+ delivery.replaceChildren();
+ for (const entry of entries) {
+  const card = document.createElement("section"); card.className = "native-request delivery-unconfirmed";
+  const title = document.createElement("h3"); title.textContent = entry.deliveryUnconfirmed ? "Delivery unconfirmed" : "Message not sent";
+  const warning = document.createElement("p"); warning.textContent = entry.deliveryUnconfirmed ? "Codex may have received this message. It will not be sent again automatically. Check the conversation before retrying." : `${entry.rejectionReason}. Your text is kept here until you retry or dismiss it.`;
+  const text = document.createElement("pre"); text.textContent = entry.message;
+  const retry = document.createElement("button"); retry.type = "button"; retry.textContent = entry.deliveryUnconfirmed ? "Retry as a new message…" : "Retry message";
+  retry.disabled = !!nativeReadOnlyReason(session?.native);
+  retry.addEventListener("click", () => {
+   if (nativeReadOnlyReason(session?.native)) return;
+   if (entry.deliveryUnconfirmed && !confirm("Send this message again? Codex may already have received the earlier copy.")) return;
+   app.outbox.settle(entry.requestId);
+   const requestId = nextHistoryRequest(app, `prompt:${entry.sessionId}`);
+   app.outbox.add(requestId, entry.sessionId, entry.message);
+   app.transport.send({ type: "prompt", requestId, sessionId: entry.sessionId, message: entry.message });
+   app.transcript.echoLocal(entry.message, requestId);
+   paintNative(app); scheduleRedraw(app, true);
+  });
+  const dismiss = document.createElement("button"); dismiss.type = "button"; dismiss.textContent = "Dismiss";
+  dismiss.addEventListener("click", () => { app.outbox.settle(entry.requestId); paintNative(app); });
+  card.append(title, warning, text, retry, dismiss); delivery.append(card);
+ }
+}
+
 /** Redraw, keeping the view pinned to the bottom unless the user scrolled up. */
 function redraw(app: App, force: boolean): void {
 	updateControls(app);
 	if (!app.view) return;
 	app.view.render(app.transcript.items, app.transcript.busy);
+	paintNative(app);
 	// Whether this lands at the bottom is `follow`'s business, not a distance
 	// re-measured here every frame. Measuring it here is what made an upward
 	// drag impossible to finish while output was streaming.
@@ -3383,15 +3757,15 @@ function stopClock(app: App): void {
 
 /** Keep the session controls honest about what they can currently do. */
 function updateControls(app: App): void {
+ const moving = !!app.sessions.find(session => session.sessionId === app.current)?.native?.handoff;
 	const send = document.getElementById("send") as HTMLButtonElement | null;
 	const input = document.getElementById("input") as HTMLTextAreaElement | null;
 	if (send) {
-		// Stop takes the send button over only when there is nothing to send.
-		// With text in the box the same tap must still deliver it: a message
-		// typed while the agent is talking is the one thing the user is most
-		// likely to want through, and a button that quietly changed meaning
-		// under their thumb would throw it away instead.
-		const stopping = app.transcript.busy && !input?.value.trim();
+  send.disabled = moving || !!nativeReadOnlyReason(app.sessions.find(session => session.sessionId === app.current)?.native);
+		// A saved draft stays in the reading pill when Stop interrupts a turn.
+		// Once editing, the action follows the agent's usual send/stop rules.
+		const reading = PHONE_COMPOSER.matches && !input?.form?.hasAttribute("data-editing");
+		const stopping = app.transcript.busy && (reading || !input?.value.trim());
 		send.dataset.mode = stopping ? "stop" : "send";
 		send.classList.toggle("stopping", stopping);
 		// `type` is what keeps the two jobs apart: as a submit button the form's
@@ -3406,31 +3780,16 @@ function updateControls(app: App): void {
 
 // ── model and reasoning pickers ───────────────────────────────────────────────
 
-/**
- * The two chips that live in the composer, and optionally the send button.
- *
- * They are here rather than in a bar of their own under the topbar because
- * this is where the choice is made: you are about to type something, and which
- * model answers it is part of typing it. Two chips rather than one, because
- * they are two decisions — the pin still travels as one `provider/id:level`
- * string for the next spawn, but that is a storage format and no reason to
- * make anyone choose both at once.
- *
- * Nothing here is provider-specific. The chips render whatever the agent lists,
- * so an agent offering Claude beside GPT needs no change on this side.
- */
-function composerControls(send = ""): string {
+function composerControls(): string {
 	return `<div class="composer-controls">
-		<button class="chip" id="model" type="button" aria-label="Change the model"
-			aria-haspopup="dialog" aria-expanded="false" aria-controls="picker-sheet">
+		<button class="chip" id="model" type="button" aria-label="Select model" aria-haspopup="dialog"
+			aria-expanded="false" aria-controls="picker-sheet">
 			<span class="chip-value" id="model-value">…</span>
 		</button>
-		<button class="chip" id="reasoning" type="button" aria-label="Change the reasoning effort"
-			aria-haspopup="dialog" aria-expanded="false" aria-controls="picker-sheet" hidden>
+		<button class="chip" id="reasoning" type="button" aria-label="Select reasoning effort" aria-haspopup="dialog"
+			aria-expanded="false" aria-controls="picker-sheet" hidden>
 			<span class="chip-value" id="reasoning-value"></span>
 		</button>
-		<span class="composer-gap"></span>
-		${send}
 	</div>`;
 }
 
@@ -3487,8 +3846,50 @@ function selectedReasoning(app: App, sessionId: string | undefined): ReasoningLe
 
 /** Both chips, from whatever is currently known. */
 function paintComposerControls(app: App): void {
+    const accountChip = document.getElementById("pi-account-chip") as HTMLButtonElement | null;
+    const summary = app.sessions.find(s => s.sessionId === app.current);
+    const accountState = app.piAccounts?.snapshot();
+    const managed = accountState?.hosts?.some(p => p.host === summary?.host && p.agent === summary?.agent);
+    if (accountChip) {
+        accountChip.hidden = !managed;
+        const provider = selectedModel(app, app.current)?.split("/")[0];
+        const accountId = provider ? summary?.piAccounts?.[provider] : undefined;
+        const account = accountState?.accounts?.find(a => a.id === accountId);
+        const accountLabel = account?.label ?? (accountId?.startsWith("external:") ? "Externally managed" : "Choose account");
+        accountChip.querySelector("span")!.textContent = accountLabel;
+        accountChip.title = `Change account: ${accountLabel}`;
+        accountChip.setAttribute("aria-label", `Change account: ${accountLabel}`);
+        accountChip.disabled = app.connection !== "online" || !provider;
+        accountChip.onclick = () => {
+            if (!app.current || !provider) return;
+            const sessionId = app.current;
+            app.piAccounts?.choose({ provider, accountId, models: app.models?.models ?? [], onSelect: (id, model) => {
+                app.transport.sendEphemeral({ type: "pi_account_select", requestId: `pi-accounts-${crypto.randomUUID()}`, sessionId, accountId: id, model });
+            } });
+        };
+        let banner = document.getElementById("pi-account-state");
+        if (!banner) { banner = document.createElement("div"); banner.id = "pi-account-state"; banner.className = "pi-account-state"; banner.setAttribute("role", "status"); accountChip.parentElement?.after(banner); }
+        const pending = summary?.piAccountSwitch;
+        banner.replaceChildren(); banner.hidden = !pending && !summary?.piAccountError;
+        if (pending) {
+            const target = accountState?.accounts?.find(a => a.id === pending.accountId)?.label ?? "selected account";
+            banner.append(document.createTextNode(pending.phase === "switching" ? "Switching account…" : `Switch to ${target} after this response`));
+            if (pending.phase === "pending") { const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "Cancel switch";
+                cancel.onclick = () => app.transport.sendEphemeral({ type: "pi_account_cancel", requestId: `pi-accounts-${crypto.randomUUID()}`, sessionId: summary!.sessionId }); banner.append(cancel); }
+        } else if (summary?.piAccountError) {
+            banner.textContent = summary.piAccountError;
+            const keep = document.createElement("button"); keep.type = "button"; keep.textContent = "Keep current account";
+            keep.onclick = () => app.transport.sendEphemeral({ type: "pi_account_cancel", requestId: `pi-accounts-${crypto.randomUUID()}`, sessionId: summary.sessionId }); banner.append(keep);
+        }
+    }
 	const value = document.getElementById("model-value");
 	if (!value) return;
+	const trigger = document.getElementById("model") as HTMLButtonElement;
+	const effortTrigger = document.getElementById("reasoning") as HTMLButtonElement;
+	const attempt = app.current ? app.resumeAttempts.get(app.current) : undefined;
+	for (const button of [trigger, effortTrigger]) {
+		button.disabled = (!!attempt && !attempt.error) || !!app.modelPending || !!app.reasoningPending;
+	}
 	const shown = selectedModel(app, app.current);
 	value.textContent = app.modelPending ? `${modelLabel(app, app.modelPending)}…` : modelLabel(app, shown);
 	// A session with no pin follows its host default, and will move when that
@@ -3496,73 +3897,75 @@ function paintComposerControls(app: App): void {
 	// is what you happen to be getting".
 	value.classList.toggle("dim", !shown);
 
-	const chip = document.getElementById("reasoning") as HTMLElement | null;
 	const level = document.getElementById("reasoning-value");
-	if (!chip || !level) return;
+	if (!level) return;
 	const reasoning = app.reasoningPending ?? selectedReasoning(app, app.current);
-	// Hidden rather than empty: an agent that does not do reasoning levels has
-	// no setting to show, and a chip reading "—" would invite a tap that opens
-	// an empty sheet.
+	// The roster can already carry a saved effort while model discovery is
+	// still pending. Show that value immediately instead of hiding the chip.
 	const levels = app.models?.reasoningLevels ?? [];
-	chip.hidden = levels.length === 0;
-	level.textContent = `Reasoning: ${reasoningLabel(reasoning)}${app.reasoningPending ? "…" : ""}`;
+	const loading = !!app.modelsLoading && !app.models?.reasoningLevels.length;
+	effortTrigger.hidden = levels.length === 0 && !reasoning && !loading;
+	const label = loading && !reasoning ? "Loading…" : reasoningLabel(reasoning);
+	level.textContent = `${label}${app.reasoningPending ? "…" : ""}`;
 	level.classList.toggle("dim", !reasoning);
+	trigger.setAttribute("aria-label", `Select model, ${value.textContent}`);
+	effortTrigger.setAttribute("aria-label", `Select reasoning effort, ${label}`);
+	trigger.title = `Model: ${value.textContent}`;
+	effortTrigger.title = `Reasoning effort: ${label}`;
 }
 
 function openSheet(app: App, kind: "model" | "reasoning"): void {
-	if (!app.current) return;
+	const session = app.sessions.find(s => s.sessionId === app.current);
+	if (!app.current || nativeReadOnlyReason(session?.native)) return;
+	const opening = !app.sheet;
+	if (!opening) closeSheet(app, false);
 	app.sheet = kind;
 	document.getElementById(kind)?.setAttribute("aria-expanded", "true");
 	renderSheet(app);
-	// Always re-ask on open: the child may have been switched from another
-	// device, or come up since the last time we looked.
-	requestModels(app);
+	if (opening) requestModels(app);
+	const sheet = document.getElementById("picker-sheet");
+	const initial = sheet?.querySelector<HTMLElement>(".option.selected:not(:disabled), .option[aria-checked=true]");
+	(initial ?? sheet?.querySelector<HTMLElement>(".sheet"))?.focus({ preventScroll: true });
+	initial?.scrollIntoView({ block: "nearest" });
 }
 
-function closeSheet(app: App): void {
-	if (app.sheet) document.getElementById(app.sheet)?.setAttribute("aria-expanded", "false");
+function closeSheet(app: App, restoreFocus = true): void {
+	const trigger = app.sheet && document.getElementById(app.sheet);
+	trigger?.setAttribute("aria-expanded", "false");
 	app.sheet = undefined;
 	document.getElementById("picker-sheet")?.remove();
 	// Back to where the caret was. A chip is a detour on the way to sending
 	// something, and it should hand the keyboard back when it is done with it.
-	if (usingKeyboard()) (document.getElementById("input") as HTMLTextAreaElement | null)?.focus();
+	if (restoreFocus && usingKeyboard()) (document.getElementById("input") ?? trigger)?.focus({ preventScroll: true });
+	else if (restoreFocus && PHONE_COMPOSER.matches) trigger?.focus({ preventScroll: true });
 }
 
-/**
- * Model rows, grouped by provider.
- *
- * The group headers appear only when there is more than one provider to tell
- * apart: with a single one they would be a label repeated down the whole
- * sheet. Order is the agent's own, so the list does not reshuffle itself
- * between two calls that returned the same models.
- */
-function modelRows(app: App, selected: string | undefined, busy: boolean, query = ""): string {
-	const models = (app.models?.models ?? []).filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(query.trim().toLowerCase()));
-	const providers: string[] = [];
-	for (const model of models) if (!providers.includes(model.provider)) providers.push(model.provider);
-	const grouped = providers.length > 1;
-	return providers
-		.map((provider) => {
-			const rows = models
-				.filter((m) => m.provider === provider)
-				.map((m) => {
-					// The group header already said the provider; repeating it on
-					// every row underneath is noise.
-					const sub = [grouped ? "" : m.provider, m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k` : ""]
-						.filter(Boolean)
-						.join(" · ");
-					return `
-			<button class="option${m.id === selected ? " selected" : ""}" data-model="${escapeAttr(m.id)}" ${busy ? "disabled" : ""}>
-				<span class="name">${escapeAttr(m.name)}</span>
-				<span class="sub">${escapeAttr(sub)}</span>
-				<span class="option-check" aria-hidden="true">${m.id === selected ? "✓" : ""}</span>
-			</button>`;
-				})
-				.join("");
-			const label = grouped ? `<p class="option-group">${escapeAttr(provider || "other")}</p>` : "";
-			return `${label}${rows}`;
-		})
-		.join("");
+/** Keep the agent’s order and distinguish identically named models across providers. */
+function modelRows(app: App, selected: string | undefined, busy: boolean, query: string, provider: string): string {
+	const catalog = app.models?.models ?? [];
+	const names = new Set<string>();
+	const duplicates = new Set<string>();
+	for (const model of catalog) {
+		if (names.has(model.name)) duplicates.add(model.name);
+		names.add(model.name);
+	}
+	const term = query.trim().toLowerCase();
+	const matches = catalog.filter(m => (!provider || provider === m.provider) && `${m.name} ${m.id}`.toLowerCase().includes(term));
+	// Pi returns its ChatGPT catalog oldest first. Keep each generation's
+	// provider order while bringing newer generations into the first screen.
+	const generation = /^openai-codex\/gpt-(\d+(?:\.\d+)?)(?:-|$)/;
+	if (matches.every(m => generation.test(m.id))) {
+		matches.sort((a, b) => generation.exec(b.id)![1]!.localeCompare(generation.exec(a.id)![1]!, "en", { numeric: true }));
+	}
+	return matches.map(m => {
+			const active = m.id === selected;
+			const suffix = term || duplicates.has(m.name) ? m.provider : "";
+			const hint = m.description || [m.provider, m.contextWindow && `${Math.round(m.contextWindow / 1000)}k context`].filter(Boolean).join(" · ");
+			return `<button type="button" class="option${active ? " selected" : ""}" data-model="${escapeAttr(m.id)}"
+				data-hint="${escapeAttr(hint)}" aria-description="${escapeAttr(hint)}" aria-label="${escapeAttr(m.name + (suffix ? ", " + suffix : ""))}" role="radio" aria-checked="${active}" ${busy ? "disabled" : ""}>
+				<span class="name">${escapeAttr(m.name)}</span>${suffix ? `<span class="sub">${escapeAttr(suffix)}</span>` : ""}
+				<span class="option-check" aria-hidden="true">${active ? icon("check") : ""}</span></button>`;
+		}).join("");
 }
 
 /** One row per level the current model and agent actually accept. */
@@ -3599,10 +4002,11 @@ function reasoningLabel(level: ReasoningLevel | "default" | undefined): string {
 }
 
 function requestModels(app: App, refresh = false): void {
-	if (!app.current || app.modelPending || app.reasoningPending) return;
+	if (!app.current || app.connection !== "online" || app.modelPending || app.reasoningPending || app.modelsLoading) return;
 	app.modelRequestId = `models:${crypto.randomUUID()}`;
 	app.modelsLoading = true;
 	app.transport.send({ type: "models", sessionId: app.current, refresh, requestId: app.modelRequestId });
+	paintComposerControls(app);
 	renderSheet(app);
 }
 
@@ -3635,48 +4039,100 @@ function renderSheet(app: App, error?: string): void {
 		sheet.id = "picker-sheet";
 		sheet.className = "sheet-backdrop";
 		document.body.appendChild(sheet);
-		sheet.addEventListener("click", (ev) => { if (ev.target === sheet) closeSheet(app); });
-		sheet.addEventListener("keydown", (ev) => {
-			if (ev.key === "Escape") { ev.stopPropagation(); closeSheet(app); }
+		sheet.addEventListener("pointerdown", (event) => {
+			if (PHONE_COMPOSER.matches && document.activeElement?.matches("#model-search, #model-custom")
+				&& (event.target as Element).closest("button")) event.preventDefault();
 		});
+		sheet.addEventListener("click", (ev) => { if (ev.target === sheet) closeSheet(app); });
+		sheet.addEventListener("keydown", pickerKeydown);
+		sheet.addEventListener("pointerover", showModelHint);
+		sheet.addEventListener("focusin", showModelHint);
+		for (const event of ["pointerout", "focusout", "scroll"]) {
+			sheet.addEventListener(event, () => sheet?.querySelector(".model-tooltip")?.remove(), true);
+		}
 	}
 	const focused = sheet.contains(document.activeElement) ? document.activeElement as HTMLInputElement : undefined;
 	const focusId = focused?.id;
+	const focusedRow = focused?.closest<HTMLButtonElement>(".option");
+	const optionsScroll = sheet.querySelector(".options")?.scrollTop ?? 0;
 	const caret = focused?.selectionStart;
 	const typed = (document.getElementById("model-custom") as HTMLInputElement | null)?.value ?? "";
 	const query = (document.getElementById("model-search") as HTMLInputElement | null)?.value ?? "";
 	const customOpen = (document.getElementById("model-custom-details") as HTMLDetailsElement | null)?.open ?? false;
+	const settingsOpen = document.getElementById("picker-settings-toggle")?.getAttribute("aria-expanded") === "true";
 	const asDefault = (document.getElementById("model-default") as HTMLInputElement | null)?.checked ?? false;
 	const busy = app.modelPending !== undefined || app.reasoningPending !== undefined;
-	const rows = kind === "model" ? modelRows(app, selected, busy, query) : reasoningRows(app, level, busy);
+	const managedAccounts = !!summary?.piAccounts;
+    const providerFilter = managedAccounts ? (document.getElementById("model-provider") as HTMLSelectElement | null)?.value ?? "" : "";
+    const providerOptions = [...new Set([...(selected ? [selected.split("/")[0]!] : []), ...(info?.models ?? []).map(m => m.provider)])];
+    const rows = kind === "model" ? modelRows(app, selected, busy, query, providerFilter) : reasoningRows(app, level, busy);
 	const catalog = info?.catalog;
 	const updated = catalog?.fetchedAt ? `Updated ${new Date(catalog.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
-	const freshness = app.modelsLoading ? "Refreshing models…" : catalog?.stale
-		? `Saved list${updated ? ` · ${updated}` : ""}` : updated || "Agent model list";
+	let freshness = updated || "Agent model list";
+	if (catalog?.stale) freshness = updated ? `Saved list · ${updated}` : "Saved list";
+	if (catalog?.source === "configured") freshness = "Configured models";
+	if (catalog?.source === "unavailable") freshness = "Live list unavailable";
+	if (app.modelsLoading) freshness = "Refreshing models…";
+	const term = query.trim();
+	let empty = kind === "reasoning" ? "No reasoning levels reported." : "No models reported.";
+	if (app.modelsLoading) empty = "Checking the agent’s model list…";
+	else if (providerFilter) empty = "No matches for this provider. Choose All providers to search the entire list.";
+	else if (kind === "model" && catalog?.source === "unavailable" && app.connection === "online") empty = "The live model list is unavailable. Refresh to try again.";
+	else if (kind === "model") {
+		const match = term ? ` matching “${term}”` : "";
+		if (app.connection !== "online" || catalog?.source === "configured" || catalog?.stale) {
+			const action = app.connection !== "online" ? "Reconnect to check for more models." :
+				summary && isHistorySession(summary) ? "Resume the session to check its live list." : "Refresh to check the agent’s list.";
+			empty = `No models${match} in the saved list. ${action}`;
+		} else if (term) empty = `This session’s agent didn’t report a model${match}.`;
+	}
 	const nextTurn = info?.appliesNextTurn ? `Changes apply next turn.${info.activeCurrent ? ` Current turn: ${modelLabel(app, info.activeCurrent)}${info.activeReasoning ? ` · ${reasoningLabel(info.activeReasoning)}` : ""}.` : ""}` : "";
+	const defaultId = info?.hostDefault ? splitModelSelection(info.hostDefault).model : info?.models.find(model => model.isDefault)?.id;
+	const defaultRow = kind === "model" && defaultId && !term && !providerFilter
+		? `<button class="option picker-default" type="button" id="use-default-model" ${busy ? "disabled" : ""}>
+			<span>Default<small>${info?.hostDefault ? "Host default" : "Agent default"} · ${escapeAttr(modelLabel(app, defaultId))}</small></span></button>` : "";
 	sheet.innerHTML = `
-		<div class="sheet ${kind === "reasoning" ? "reasoning-sheet" : ""}" role="dialog" aria-modal="true" aria-label="${kind === "model" ? "Model" : "Reasoning"}">
-			<header><h2>${kind === "model" ? "Model" : "Reasoning"}</h2><button class="icon" id="sheet-close" title="Close">✕</button></header>
-			<div class="picker-catalog"><span role="status">${escapeAttr(freshness)}</span><button id="model-refresh" type="button" ${busy || app.modelsLoading || app.connection !== "online" ? "disabled" : ""}>Refresh</button></div>
+		<div class="sheet ${kind === "model" ? "model-sheet" : "reasoning-sheet"}" role="dialog" tabindex="-1" aria-modal="true" aria-label="${kind === "model" ? "Select model" : "Reasoning effort"}">
+			<header class="picker-heading">
+				${kind === "model" ? `<input id="model-search" type="search" placeholder="Select model" aria-label="Search models" autocomplete="off" value="${escapeAttr(query)}">` :
+					`<h2>Reasoning effort</h2>`}
+				<button type="button" class="picker-more" id="picker-settings-toggle" aria-label="${kind === "model" ? "Model options" : "Reasoning options"}" title="${kind === "model" ? "Model options" : "Reasoning options"}" aria-expanded="${settingsOpen}" aria-controls="picker-settings">•••</button>
+			</header>
+			<div id="picker-settings" class="picker-settings" ${settingsOpen ? "" : "hidden"}>
+				<div class="picker-catalog"><span role="status">${escapeAttr(freshness)}</span><button id="model-refresh" type="button" ${busy || app.modelsLoading || app.connection !== "online" ? "disabled" : ""}>Refresh</button></div>
+				${kind === "model" && managedAccounts ? `<label class="model-provider-control"><span>Provider</span><select id="model-provider" aria-label="Model provider"><option value="">All providers</option>${providerOptions.map(p => `<option value="${escapeAttr(p)}" ${p === providerFilter ? "selected" : ""}>${escapeAttr(app.piAccounts?.snapshot()?.providers.find(provider => provider.id === p)?.name ?? p)}</option>`).join("")}</select></label>` : ""}
+				${summary?.native ? "" : `<label class="check"><input type="checkbox" id="model-default" ${asDefault ? "checked" : ""} ${busy ? "disabled" : ""}>
+					<span>Default for new ${escapeAttr(agentLabel(summary?.agent ?? app.defaultAgents[host] ?? "agent"))} sessions on ${escapeAttr(host)}</span></label>`}
+				${kind === "model" ? `<details id="model-custom-details" ${customOpen ? "open" : ""}><summary>Custom model…</summary><div class="custom">
+					<input id="model-custom" aria-label="Custom provider and model ID" placeholder="provider/model-id" value="${escapeAttr(typed)}" autocapitalize="none" spellcheck="false" ${busy ? "disabled" : ""}>
+					<button class="primary" id="model-use" ${busy ? "disabled" : ""}>Use</button></div></details>` : ""}
+			</div>
 			${error ? `<p class="sheet-error" role="alert">${escapeAttr(error)}</p>` : ""}
+			${summary?.native ? `<p class="hint">Conversation settings — also affect mcodex</p>` : ""}
 			${info?.detail ? `<p class="hint">${escapeAttr(info.detail)}</p>` : ""}
+			${kind === "model" ? '<p class="hint" id="model-cache-notice" hidden></p>' : ""}
 			${nextTurn ? `<p class="hint">${escapeAttr(nextTurn)}</p>` : ""}
-			${kind === "model" ? `<input id="model-search" type="search" placeholder="Search models…" aria-label="Search models" value="${escapeAttr(query)}" autocomplete="off" />` : ""}
-			<div class="options">${rows || `<p class="hint">${query ? "No matching models" : app.modelsLoading ? "Asking the agent…" : "No models reported"}</p>`}</div>
-			<label class="check"><input type="checkbox" id="model-default" ${asDefault ? "checked" : ""} ${busy ? "disabled" : ""} />
-				<span>Default for new ${escapeAttr(agentLabel(summary?.agent ?? app.defaultAgents[host] ?? "agent"))} sessions on ${escapeAttr(host)}
-				${info?.hostDefault ? `<small>Current default: ${escapeAttr(modelLabel(app, info.hostDefault))}${splitModelSelection(info.hostDefault).reasoning ? ` · ${reasoningLabel(splitModelSelection(info.hostDefault).reasoning)}` : ""}</small>` : ""}</span>
-			</label>
-			${kind === "model" ? `<details id="model-custom-details" ${customOpen ? "open" : ""}><summary>Custom model…</summary><div class="custom">
-				<input id="model-custom" aria-label="Custom provider and model ID" placeholder="provider/model-id" value="${escapeAttr(typed)}" autocapitalize="none" spellcheck="false" ${busy ? "disabled" : ""} />
-				<button class="primary" id="model-use" ${busy ? "disabled" : ""}>Use</button></div></details>` : ""}
-			${app.modelPending ? `<p class="hint">Switching to ${escapeAttr(modelLabel(app, app.modelPending))}…</p>` : ""}
-			${app.reasoningPending ? `<p class="hint">Setting reasoning to ${reasoningLabel(app.reasoningPending)}…</p>` : ""}
+			<div class="options">
+				${defaultRow}
+				<div role="${kind === "model" ? "radiogroup" : "group"}" aria-label="${kind === "model" ? "Available models" : "Reasoning levels"}">${rows || `<p class="hint" role="status">${escapeAttr(empty)}</p>`}</div>
+			</div>
+			${app.modelPending ? `<p class="hint" role="status">Switching to ${escapeAttr(modelLabel(app, app.modelPending))}…</p>` : ""}
+			${app.reasoningPending ? `<p class="hint" role="status">Setting reasoning to ${reasoningLabel(app.reasoningPending)}…</p>` : ""}
 		</div>`;
+	paintCacheNotice(summary?.contextUsage, selected, app.connection === "online");
 	positionSheet(sheet, kind);
-	document.getElementById("sheet-close")?.addEventListener("click", () => closeSheet(app));
+	document.getElementById("picker-settings-toggle")?.addEventListener("click", event => {
+		(event.currentTarget as HTMLElement).setAttribute("aria-expanded", String(!settingsOpen));
+		renderSheet(app);
+	});
+	if (defaultId) document.getElementById("use-default-model")?.addEventListener("click", () => applyModel(app, sessionId, defaultId));
+	document.getElementById("model-custom-details")?.addEventListener("toggle", () => positionSheet(sheet, kind));
 	document.getElementById("model-refresh")?.addEventListener("click", () => requestModels(app, true));
-	document.getElementById("model-search")?.addEventListener("input", () => renderSheet(app));
+	document.getElementById("model-provider")?.addEventListener("change", () => renderSheet(app));
+	document.getElementById("model-search")?.addEventListener("input", () => {
+		sheet.querySelector(".options")!.scrollTop = 0;
+		renderSheet(app);
+	});
 	for (const el of sheet.querySelectorAll<HTMLElement>(".option[data-model]")) {
 		el.addEventListener("click", () => applyModel(app, sessionId, el.dataset.model as string));
 	}
@@ -3687,45 +4143,97 @@ function renderSheet(app: App, error?: string): void {
 	const use = () => { if (custom?.value.trim()) applyModel(app, sessionId, custom.value.trim()); };
 	document.getElementById("model-use")?.addEventListener("click", use);
 	custom?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") use(); });
-	if (focusId) {
-		const restored = document.getElementById(focusId) as HTMLInputElement | null;
-		restored?.focus({ preventScroll: true });
-		if (caret != null) restored?.setSelectionRange(caret, caret);
+	const options = sheet.querySelector<HTMLElement>(".options")!;
+	options.scrollTop = optionsScroll;
+	const restored = focusId ? document.getElementById(focusId) : focusedRow ?
+		[...options.querySelectorAll<HTMLElement>(".option")].find(row => row.dataset.model === focusedRow.dataset.model && row.dataset.reasoning === focusedRow.dataset.reasoning) : undefined;
+	if (restored) {
+		restored.focus({ preventScroll: true });
+		if (caret != null && restored instanceof HTMLInputElement) restored.setSelectionRange(caret, caret);
+	} else if (focused) sheet.querySelector<HTMLElement>(".sheet")?.focus({ preventScroll: true });
+}
+
+function pickerKeydown(event: KeyboardEvent): void {
+	const sheet = event.currentTarget as HTMLElement;
+	const target = event.target as HTMLElement;
+	const rows = [...sheet.querySelectorAll<HTMLButtonElement>(".option:not(:disabled)")];
+	if (event.key === "Tab") {
+		const stops = [...sheet.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select, summary")]
+			.filter(el => el.getClientRects().length);
+		const end = event.shiftKey ? stops[0] : stops.at(-1);
+		if (end === target) {
+			event.preventDefault();
+			(event.shiftKey ? stops.at(-1) : stops[0])?.focus();
+		}
+		return;
+	}
+	if (target.closest(".picker-settings") || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+	const search = sheet.querySelector<HTMLInputElement>("#model-search");
+	const index = rows.indexOf(target.closest(".option") as HTMLButtonElement);
+	if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+		event.preventDefault();
+		const direction = event.key === "ArrowDown" ? 1 : -1;
+		const next = index < 0 ? (direction > 0 ? 0 : rows.length - 1) : (index + direction + rows.length) % rows.length;
+		rows[next]?.focus();
+	} else if (search && target === search && event.key === "Enter") {
+		event.preventDefault();
+		rows[0]?.click();
+	} else if (search && target !== search && event.key.length === 1 && event.key !== " ") {
+		event.preventDefault();
+		search.focus();
+		search.value += event.key;
+		search.dispatchEvent(new Event("input"));
 	}
 }
 
-/**
- * Put a desktop picker beside the control that opened it: a composer chip, or
- * the Hosts row.
- *
- * Touch screens keep the CSS bottom sheet. On a fine pointer the backdrop is
- * only a click-away layer, while the dialog is measured and placed above the
- * chip (or below it when that is the only side with room). Measuring after the
- * rows are painted also keeps a short reasoning menu close to its own chip.
- */
+function showModelHint(event: Event): void {
+	const sheet = event.currentTarget as HTMLElement;
+	const row = (event.target as HTMLElement).closest<HTMLElement>("[data-hint]");
+	sheet.querySelector(".model-tooltip")?.remove();
+	if (!row?.dataset.hint || !FINE_POINTER.matches) return;
+	if (event.type === "focusin" && !row.matches(":focus-visible")) return;
+	const tip = document.createElement("div");
+	tip.className = "model-tooltip";
+	tip.setAttribute("role", "tooltip");
+	tip.textContent = row.dataset.hint;
+	sheet.append(tip);
+	const rect = sheet.querySelector(".sheet")!.getBoundingClientRect();
+	const box = tip.getBoundingClientRect();
+	const left = rect.left - box.width - 8;
+	const x = left >= 8 ? left : rect.right + 8;
+	if (x + box.width > innerWidth - 8) { tip.remove(); return; }
+	tip.style.left = `${x}px`;
+	tip.style.top = `${Math.max(8, Math.min(innerHeight - box.height - 8, row.getBoundingClientRect().top))}px`;
+}
+
 function positionSheet(backdrop: HTMLElement, anchorId: string): void {
-	if (!FINE_POINTER.matches) return;
+	const picker = backdrop.id === "picker-sheet";
+	if (!picker && !FINE_POINTER.matches) return;
 	const anchor = document.getElementById(anchorId);
 	const dialog = backdrop.querySelector<HTMLElement>(".sheet");
 	if (!anchor || !dialog) return;
-
-	const gap = 8;
-	const edge = 12;
+	const edge = 8;
+	const gap = 6;
+	const viewport = window.visualViewport;
+	const topEdge = (viewport?.offsetTop ?? 0) + edge;
+	const bottomEdge = topEdge + (viewport?.height ?? innerHeight) - edge * 2;
 	const anchorBox = anchor.getBoundingClientRect();
-	const dialogBox = dialog.getBoundingClientRect();
-	const roomAbove = anchorBox.top - edge - gap;
-	const roomBelow = window.innerHeight - anchorBox.bottom - edge - gap;
-	const above = dialogBox.height <= roomAbove || roomAbove >= roomBelow;
-	const top = above
-		? Math.max(edge, anchorBox.top - dialogBox.height - gap)
-		: Math.min(window.innerHeight - dialogBox.height - edge, anchorBox.bottom + gap);
-	const left = Math.min(Math.max(edge, anchorBox.left), window.innerWidth - dialogBox.width - edge);
-	dialog.style.top = `${Math.round(top)}px`;
-	dialog.style.left = `${Math.round(left)}px`;
+	const above = anchorBox.top - gap - topEdge;
+	const below = bottomEdge - anchorBox.bottom - gap;
+	if (picker) {
+		const room = Math.min(bottomEdge - topEdge, Math.max(above, below));
+		dialog.style.maxHeight = `${Math.max(100, FINE_POINTER.matches ? Math.min(520, room) : room)}px`;
+	}
+	const box = dialog.getBoundingClientRect();
+	const top = above >= box.height || above >= below ? anchorBox.top - gap - box.height : anchorBox.bottom + gap;
+	dialog.style.top = `${Math.max(topEdge, Math.min(bottomEdge - box.height, top))}px`;
+	const left = anchorBox.left;
+	dialog.style.left = `${Math.min(innerWidth - box.width - edge, Math.max(edge, left))}px`;
 }
 
 function applyModel(app: App, sessionId: string, model: string): void {
-	const forNewSessions = (document.getElementById("model-default") as HTMLInputElement | null)?.checked ?? false;
+ if (nativeReadOnlyReason(app.sessions.find(session => session.sessionId === sessionId)?.native)) return;
+	const forNewSessions = !app.sessions.find(session => session.sessionId === sessionId)?.native && ((document.getElementById("model-default") as HTMLInputElement | null)?.checked ?? false);
 	app.modelPending = model;
 	app.modelRequestId = `model:${crypto.randomUUID()}`;
 	app.transport.send({ type: "set_model", sessionId, model, forNewSessions, requestId: app.modelRequestId });
@@ -3734,7 +4242,8 @@ function applyModel(app: App, sessionId: string, model: string): void {
 }
 
 function applyReasoning(app: App, sessionId: string, level: ReasoningLevel | "default"): void {
-	const forNewSessions = (document.getElementById("model-default") as HTMLInputElement | null)?.checked ?? false;
+ if (nativeReadOnlyReason(app.sessions.find(session => session.sessionId === sessionId)?.native)) return;
+	const forNewSessions = !app.sessions.find(session => session.sessionId === sessionId)?.native && ((document.getElementById("model-default") as HTMLInputElement | null)?.checked ?? false);
 	app.reasoningPending = level;
 	app.modelRequestId = `reasoning:${crypto.randomUUID()}`;
 	app.transport.send({ type: "set_reasoning", sessionId, level, forNewSessions, requestId: app.modelRequestId });
@@ -3765,6 +4274,8 @@ function usingKeyboard(): boolean {
 }
 
 function autoGrow(el: HTMLTextAreaElement): void {
+	const preview = el.form?.querySelector(".draft-preview");
+	if (preview) preview.textContent = el.value || el.placeholder;
 	el.style.height = "auto";
 	el.style.height = `${el.scrollHeight}px`;
 }

@@ -129,7 +129,7 @@ See the [glossary](glossary.md#models-and-credentials).
 | `proxy` | **`true`** | **`false`** — the hub stays out of it; the agent uses its own sign-in or key. Right for every `runner = "local"` setup. **`true`** — the hub holds the key. The agent on the other machine gets only a fake placeholder key, and its requests travel back to the hub through an SSH tunnel (`ssh -R`); the hub swaps in the real key on the way out. |
 | `provider` | `"anthropic"` | Which provider's traffic is sent through the hub. A model from a *different* provider goes out directly, using whatever credentials exist where the agent runs. The hub warns you about that, because otherwise you'd only find out when a message fails. |
 | `api_key_env` | `"ANTHROPIC_API_KEY"` | The name of the environment variable that holds the real key **on the hub**. For a systemd service, that means `hub.env`, not your terminal's settings. |
-| `proxy_port` | `8787` | The port the hub's key proxy listens on. The agent's machine reaches it on the same port number. |
+| `proxy_port` | `8787` | The port the hub's key proxy listens on. Direct SSH forwards use the same port; reverse transport uses a per-runner port on the compute node and adjusts the agent's injected URL. |
 | `upstream` | `"https://api.anthropic.com"` | Where the hub sends model requests. Change it only if you run your own gateway in front of the provider. |
 | `model` | — | The model new sessions start on when nothing more specific is set (see [Which model a session starts on](#which-model-a-session-starts-on)). |
 
@@ -240,7 +240,8 @@ How the hub looks after allocations on `slurm` hosts.
 |---|---|---|
 | `renew_before_minutes` | `15` | This many minutes before an allocation's walltime ends, the hub books a replacement and moves sessions over without interrupting them — so nobody waits in the queue at that moment. |
 | `idle_grace_minutes` | `30` | How long after the last message a host still counts as "in use". The hub renews allocations and rebuilds lost connections only while a host is in use; a chat merely left open in a browser doesn't keep a machine booked. |
-| `idle_timeout_minutes` | `120` | After this long with no activity, the runner exits and gives the allocation back. The next message books a new one and waits in the queue. |
+| `idle_timeout_minutes` | `120` | After this long with no activity, the runner exits and gives the allocation back. The next message books a new one and waits in the queue. A `local` host's runner has nothing to give back, so it ignores this and stops only with the hub. |
+| `auto_archive_hours` | `0` (disabled) | Set `24` to archive conversations after a day without user or agent activity. Ongoing or queued work, unfinished turns, watches and pending wake-ups protect the whole parent/child conversation. History stays in Recents and can be resumed. This does not extend the allocation idle timeout. |
 | `heartbeat_seconds` | `20` | How often the hub checks that the runner is alive. After three missed answers, it rebuilds the connection. |
 
 ## `[agent_control]`

@@ -13,8 +13,8 @@ export function matchesConversation(query: string, ...fields: Array<string | und
 /** Filter before building the forest, so a matching child is independently reachable. */
 export function filterSessions(sessions: SessionSummary[], query: string, agent: string, host: string): SessionSummary[] {
 	return sessions.filter((session) =>
-		(!agent || session.agent === agent) && (!host || (session.targetCluster ?? session.host) === host) &&
-		matchesConversation(query, session.title, session.cwd, session.host, session.targetCluster, session.agent, agentLabel(session.agent ?? "")),
+		(!agent || session.agent === agent) && (!host || (session.publicHost ?? session.targetCluster ?? session.host) === host) &&
+		matchesConversation(query, session.title, session.cwd, session.host, session.publicHost, session.targetCluster, session.agent, agentLabel(session.agent ?? "")),
 	);
 }
 

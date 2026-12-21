@@ -31,9 +31,9 @@ const check = (label, ok, detail = "") => {
 };
 
 /** A GET that keeps the body as bytes, so an encoding can be undone by hand. */
-function get(port, path, headers = {}) {
+function get(port, path, headers = {}, method = "GET") {
   return new Promise((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port, path, headers }, (res) => {
+    const req = request({ host: "127.0.0.1", port, path, headers, method }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -52,7 +52,11 @@ if (!jsAsset) {
 const assetPath = `/assets/${jsAsset}`;
 const original = readFileSync(join(ROOT, "assets", jsAsset));
 
-const server = createHttpServer({ root: ROOT, log: () => {} });
+const server = createHttpServer({ root: ROOT, log: () => {}, routes: [(_req, res, url) => {
+  if (url.pathname !== "/api/status") return false;
+  res.writeHead(204).end();
+  return true;
+}] });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const { port } = server.address();
 
@@ -135,6 +139,16 @@ console.log("\nnegotiation");
 
 // ── the paths that must not have changed ───────────────────────────────────
 console.log("\nunchanged behaviour");
+{
+  const asset = await get(port, "/assets/katex-no-longer-in-build.js");
+  check("a stale chunk URL returns a plain 404", asset.status === 404 && asset.headers["content-type"] === "text/plain");
+  for (const method of ["GET", "POST"]) {
+    const missing = await get(port, "/api/voice/sessions", {}, method);
+    check(`a removed API endpoint returns JSON 404 for ${method}`,
+      missing.status === 404 && missing.headers["content-type"] === "application/json" && JSON.parse(missing.body).error === "not found");
+  }
+  check("registered API routes take precedence", (await get(port, "/api/status")).status === 204);
+}
 {
   const res = await get(port, "/no/such/deep/link", { "accept-encoding": "br" });
   check("a deep link still falls back to the shell", res.status === 200);

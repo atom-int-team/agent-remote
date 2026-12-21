@@ -20,6 +20,9 @@
  *
  *   begin()                    the hub takes the prompt
  *     │  open    ── the allocation and the child, when they weren't up already
+ *     │  workflow ─ checking and reloading an out-of-date workflow extension
+ *     │  model   ── verifying and applying the selected model
+ *     │  hold    ── waiting for an agent that is settling or compacting
  *     │  send    ── the write reaching the child, confirmed by the runner ack
  *     │  start   ── the child accepting it, up to `agent_start`
  *     │  first   ── the model, up to the first thing a user can read
@@ -44,7 +47,7 @@
 export const VISIBLE_EVENTS = new Set(["message_start", "message_update", "message_end", "tool_execution_start"]);
 
 /** Stage boundaries, in the order a healthy turn passes through them. */
-export const TURN_STAGES = ["open", "send", "start", "first", "tail"] as const;
+export const TURN_STAGES = ["open", "workflow", "model", "hold", "send", "start", "first", "tail"] as const;
 export type TurnStage = (typeof TURN_STAGES)[number];
 
 export type TurnOutcome = "done" | "failed" | "aborted" | "steered";

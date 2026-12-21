@@ -81,7 +81,7 @@ function makePng(width, height) {
 const plot = join(reports, "hydrogen_falls_CNH_w188.png");
 writeFileSync(plot, makePng(PLOT_WIDTH, PLOT_HEIGHT));
 const readme = join(reports, "README.md");
-writeFileSync(readme, "# Combined summary\n\nRMSE 0.031 eV/A over 412 frames.\n\nThe [CNH report](cnh/report.md) has the per-fall split.\n");
+writeFileSync(readme, "# Combined summary\n\nRMSE 0.031 eV/A over 412 frames. The squared error is $x^2$.\n\nThe [CNH report](cnh/report.md) has the per-fall split.\n");
 writeFileSync(join(reports, "cnh", "report.md"), "# CNH\n\nFall A: 0.028 eV/A. Fall B: 0.034 eV/A.\n");
 const missing = join(reports, "never_written.md");
 
@@ -141,9 +141,13 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch();
 const errors = [];
 try {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1, reducedMotion: "reduce" });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1, reducedMotion: "reduce", serviceWorkers: "block" });
   await context.addInitScript(() => localStorage.setItem("agent-remote.token", "test-token"));
   const page = await context.newPage();
+  const mathChunk = "**/assets/katex-*.js";
+  let releaseMath, mathRequests = 0;
+  const gatedMath = new Promise(resolve => { releaseMath = resolve; });
+  await page.route(mathChunk, async route => { mathRequests++; await gatedMath; await route.continue(); });
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto(`${base}/#/s/${id}`);
 
@@ -167,8 +171,15 @@ try {
   assert.equal(await page.locator(".file-figure img").getAttribute("src"), before, "a cached figure is repainted in the same frame");
 
   // ── the sheet ────────────────────────────────────────────────────────────
+  assert.equal(mathRequests, 0, "a conversation without equations never requests KaTeX");
+  const mathRequested = page.waitForRequest(mathChunk);
   await page.locator(".file-link", { hasText: "README.md" }).click();
   await page.waitForSelector("#file-sheet .file-body");
+  await mathRequested;
+  assert.equal(await page.locator("#file-sheet .math-fallback").innerText(), "x^2", "TeX stays readable during the first download");
+  releaseMath();
+  await page.locator("#file-sheet math msup").waitFor({ state: "attached" });
+  assert.equal(mathRequests, 1, "the open Markdown file upgrades in place without another download");
   assert.match(await page.locator("#file-sheet .file-body").innerText(), /RMSE 0\.031/, "markdown renders as a report");
   assert.match(await page.locator("#file-sheet .file-meta").innerText(), /lab/, "and says which machine it came from");
   if (shots) await page.screenshot({ path: join(shots, "sheet-readme.png") });
@@ -211,13 +222,17 @@ try {
   // ── the sheet on a desktop ───────────────────────────────────────────────
   // A mouse gets compact picker styling for menus, and a document must not:
   // it opened as a narrow, title-less box pinned over the sidebar.
-  const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, reducedMotion: "reduce" });
+  const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, reducedMotion: "reduce", serviceWorkers: "block" });
   await desktop.addInitScript(() => localStorage.setItem("agent-remote.token", "test-token"));
   const wide = await desktop.newPage();
+  await wide.route(mathChunk, route => route.abort());
   wide.on("pageerror", (error) => errors.push(error.message));
   await wide.goto(`${base}/#/s/${id}`);
+  const failedMath = wide.waitForEvent("requestfailed", request => request.url().includes("/assets/katex-"));
   await wide.locator(".file-link", { hasText: "README.md" }).click();
   await wide.waitForSelector("#file-sheet .file-body");
+  await failedMath;
+  assert.equal(await wide.locator("#file-sheet .math-fallback").innerText(), "x^2", "a failed download leaves readable TeX");
   const sheetBox = await wide.locator("#file-sheet .file-sheet").boundingBox();
   assert.ok(sheetBox.width >= 700, `a document gets a reading width on a desktop, not a menu's (${sheetBox.width}px)`);
   assert.ok(Math.abs(sheetBox.x + sheetBox.width / 2 - 640) <= 2, `and sits in the middle of the window, not over the sidebar (x=${sheetBox.x})`);

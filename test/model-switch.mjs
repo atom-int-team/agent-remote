@@ -104,6 +104,8 @@ process.stdin.on("data", (chunk) => {
       emit({ type: "response", id: msg.id, success: true, data: { commands: [] } });
     } else if (msg.type === "get_state") {
       emit({ type: "response", id: msg.id, command: "get_state", success: true, data: { sessionFile: "/tmp/fake/session.jsonl", model: asModel(current), thinkingLevel } });
+    } else if (msg.type === "get_session_stats") {
+      emit({ type: "response", id: msg.id, success: true, data: { contextUsage: { tokens: 84000, contextWindow: 200000 } } });
     } else if (msg.type === "get_available_models") {
       emit({ type: "response", id: msg.id, command: "get_available_models", success: true, data: { models: MODELS } });
     } else if (msg.type === "set_model") {
@@ -123,7 +125,7 @@ process.stdin.on("data", (chunk) => {
       emit({ type: "response", id: msg.id, command: "set_thinking_level", success: true });
     } else if (msg.type === "prompt") {
       emit({ type: "agent_start" });
-      emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "on " + current }] } });
+      emit({ type: "message_end", message: { role: "assistant", provider: asModel(current).provider, model: asModel(current).id, content: [{ type: "text", text: "on " + current }] } });
       emit({ type: "agent_end" });
     }
   }
@@ -221,10 +223,10 @@ console.log("\nMODEL STRINGS");
   check("a display name matches", matchModel("Claude Opus 5", list)?.id === "anthropic/claude-opus-5");
   check("a bare id offered twice is refused, not guessed", matchModel("shared-id", list) === "ambiguous");
   check("something nobody offers matches nothing", matchModel("gpt-9", list) === undefined);
-  check("retired ChatGPT models are identified", ["gpt-5.1", "gpt-5.1-codex-max", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4-mini"]
+  check("retired ChatGPT models are identified", ["gpt-5.1", "gpt-5.1-codex-max", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.4-mini"]
     .every((id) => isUnsupportedChatGptCodexModel(`openai-codex/${id}`)));
   check("the API-key provider is not filtered", !isUnsupportedChatGptCodexModel("openai/gpt-5.1"));
-  check("supported ChatGPT models remain", ["gpt-5.3-codex-spark", "gpt-5.5", "gpt-5.6-terra"]
+  check("supported ChatGPT models remain", ["gpt-5.5", "gpt-5.6-terra"]
     .every((id) => !isUnsupportedChatGptCodexModel(`openai-codex/${id}`)));
 }
 
@@ -288,20 +290,59 @@ try {
     metaOnDisk(id).observedModel === "anthropic/claude-from-config" && metaOnDisk(id).model === undefined,
     JSON.stringify({ observed: metaOnDisk(id).observedModel, pin: metaOnDisk(id).model }));
 
+  const activityBeforeUsage = registry.list().find(s => s.sessionId === id);
+  for (let i = 0; i < 40 && !registry.list().find(s => s.sessionId === id)?.contextUsage?.tokens; i++) await sleep(50);
+  const usageSummary = registry.list().find(s => s.sessionId === id);
+  check("context stats reach the real session roster", usageSummary.contextUsage?.tokens === 84000);
+  check("context refreshes do not advance activity or transcript cursors", usageSummary.seq === activityBeforeUsage.seq && usageSummary.lastActivity === activityBeforeUsage.lastActivity);
+  check("runtime context is not written into metadata", metaOnDisk(id).contextUsage === undefined);
+
   const info = await registry.models(id);
   const modelIds = info.models.map((m) => m.id);
-  check("the picker lists what the AGENT offers, not what config says", info.models.length === 7 && info.available, JSON.stringify(modelIds));
+  check("the picker lists what the AGENT offers, not what config says", info.models.length === 6 && info.available, JSON.stringify(modelIds));
   check("retired ChatGPT models are absent from the picker", !modelIds.some(isUnsupportedChatGptCodexModel), JSON.stringify(modelIds));
   check("current and plan-eligible ChatGPT models remain in the picker",
-    ["openai-codex/gpt-5.3-codex-spark", "openai-codex/gpt-5.5", "openai-codex/gpt-5.6-terra"].every((model) => modelIds.includes(model)),
+    ["openai-codex/gpt-5.5", "openai-codex/gpt-5.6-terra"].every((model) => modelIds.includes(model)),
     JSON.stringify(modelIds));
   check("and what it is on right now", info.current === "anthropic/claude-from-config", info.current);
   check("and its current reasoning level", info.reasoning === "medium", info.reasoning);
   check("with nothing pinned yet", info.pinned === undefined && info.resolved === "anthropic/claude-from-config");
   check("a retired saved default is ignored", info.hostDefault === undefined && !spawns()[0]?.join(" ").includes("gpt-5.1"), JSON.stringify(info));
 
+  console.log("\nPROGRESSIVE MODEL DISCOVERY");
+  const originalCatalog = registry.readModelCatalog;
+  const originalRpc = registry.rpc;
+  let finishCatalog, finishState;
+  registry.readModelCatalog = () => new Promise(resolve => { finishCatalog = resolve; });
+  registry.rpc = (sessionId, command, ...rest) => command.type === "get_state"
+    ? new Promise(resolve => { finishState = resolve; })
+    : originalRpc.call(registry, sessionId, command, ...rest);
+  const updates = [];
+  const pendingModels = registry.models(id, false, snapshot => updates.push(snapshot));
+  check("cached models and reasoning are published before remote replies", updates[0]?.models.length === info.models.length && updates[0]?.reasoning === "medium" && updates[0]?.refreshing === true);
+  check("catalog and state requests start together", !!finishCatalog && !!finishState);
+  finishState({ data: { model: { provider: "anthropic", id: "claude-from-config" }, thinkingLevel: "high" } });
+  await Promise.resolve();
+  await Promise.resolve();
+  check("current reasoning arrives while the catalog is still pending", updates.at(-1)?.reasoning === "high" && updates.at(-1)?.refreshing === true);
+  finishCatalog({ models: info.models, catalog: { source: "live", stale: false } });
+  check("the final answer completes the refresh", !(await pendingModels).refreshing);
+  const reverseUpdates = [];
+  const reverse = registry.models(id, false, snapshot => reverseUpdates.push(snapshot));
+  finishCatalog({ models: info.models.slice(0, 2), catalog: { source: "live", stale: false } });
+  await Promise.resolve();
+  await Promise.resolve();
+  check("catalog choices arrive while state is still pending", reverseUpdates.at(-1)?.models.length === 2);
+  finishState({ data: { thinkingLevel: "medium" } });
+  await reverse;
+  registry.readModelCatalog = originalCatalog;
+  registry.rpc = originalRpc;
+  await registry.models(id);
+
   console.log("\nSWITCHING");
   await registry.setModel(id, "openai/gpt-5.5");
+  await sleep(350);
+  check("a new model cannot inherit the old context percentage", registry.list().find(s => s.sessionId === id)?.contextUsage?.state === "waiting");
   const set = sent().filter((m) => m.type === "set_model");
   check("the running child is switched", set.length === 1 && set[0].provider === "openai" && set[0].modelId === "gpt-5.5", JSON.stringify(set[0]));
   check("the choice is pinned to the session", metaOnDisk(id).model === "openai/gpt-5.5:medium");
@@ -465,8 +506,10 @@ try {
   await waitFor((m) => m.type === "authed", "authed");
 
   ws.send(JSON.stringify({ type: "models", sessionId: id }));
-  const listed = await waitFor((m) => m.type === "models", "models");
-  check("the phone can ask what a session can run on", listed.sessionId === id && listed.models.length === 7);
+  const preview = await waitFor((m) => m.type === "models" && m.refreshing, "cached models");
+  check("the socket sends a usable snapshot before completion", preview.models.length === 6);
+  const listed = await waitFor((m) => m.type === "models" && !m.refreshing, "models");
+  check("the phone can ask what a session can run on", listed.sessionId === id && listed.models.length === 6);
 
   inbox.length = 0;
   ws.send(JSON.stringify({ type: "set_model", sessionId: id, model: "openai/gpt-5.5" }));

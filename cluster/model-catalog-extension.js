@@ -30,13 +30,20 @@ export default function (pi) {
 	let pending = Promise.resolve();
 
 	async function refresh(ctx, force) {
+        if (process.env.AGENT_REMOTE_PI_ACCOUNTS === "1") {
+            await ctx.modelRegistry.refresh({ allowNetwork: !!force, force: !!force, signal: AbortSignal.timeout(12000) });
+            const anthropic = ctx.modelRegistry.getProvider?.("anthropic");
+            if (anthropic?.agentRemoteCatalog) await ctx.modelRegistry.refresh({ providers: ["anthropic"], allowNetwork: true, force: !!force, signal: AbortSignal.timeout(12000) });
+            catalog = { source: "registry", stale: false, fetchedAt: Date.now(), ...(anthropic?.agentRemoteCatalog?.stale ? { stale: true, detail: anthropic.agentRemoteCatalog.detail } : {}) };
+            return;
+        }
 		const helper = process.env.AGENT_REMOTE_MODEL_CATALOG ?? join(homedir(), ".agent-remote/bin/model-catalog.py");
 		try {
 			const { stdout } = await execute("python3", [helper, ...(force ? ["--refresh"] : [])], { timeout: 16000, maxBuffer: 2 * 1024 * 1024 });
 			const result = JSON.parse(stdout);
 			catalog = result.catalog;
 			// Reload disk additions too; registered endpoint overrides survive refresh.
-			ctx.modelRegistry.refresh();
+			await ctx.modelRegistry.refresh();
 			const existing = ctx.modelRegistry.getAll().filter((m) => m.provider === "openai-codex");
 			const template = existing.find((m) => m.id === "gpt-5.5") ?? existing[0];
 			if (!template) return;
@@ -56,6 +63,7 @@ export default function (pi) {
 				};
 				models.set(model.id, model);
 				metadata.set(model.id, {
+					description: discovered.description,
 					reasoningLevels: levels,
 					defaultReasoning: levels.includes(discovered.defaultReasoning) ? discovered.defaultReasoning : levels.includes("medium") ? "medium" : levels[0],
 					reasoningDescriptions: Object.fromEntries(levels.map((level) => [level, discovered.reasoningDescriptions?.[level] ?? ""])),
@@ -74,13 +82,23 @@ export default function (pi) {
 				if (!ctx.modelRegistry.getProvider?.("openai-codex")) throw new Error("The installed agent has no Codex provider");
 				pi.registerProvider("openai-codex", { api: template.api, baseUrl: template.baseUrl, models: [...models.values()] });
 			}
+			// Registration updates future selections. An idle session may still hold
+			// the old model object, which Pi uses for both its meter and compaction.
+			const active = ctx.model;
+			const corrected = active?.provider === "openai-codex" && models.get(active.id);
+			if (corrected && corrected.contextWindow !== active.contextWindow && ctx.isIdle()) {
+				const level = pi.getThinkingLevel();
+				if (await pi.setModel(corrected)) {
+					if (pi.getThinkingLevel() !== level) pi.setThinkingLevel(level);
+				}
+			}
 		} catch {
 			catalog = { ...catalog, stale: true, detail: "Model discovery failed; showing the existing registry" };
 		}
 	}
 
 	function options(ctx) {
-		return ctx.modelRegistry.getAvailable().map((model) => ({ ...model, ...(model.provider === "openai-codex" ? metadata.get(model.id) : {}) }));
+		return ctx.modelRegistry.getAvailable().filter(m => !m.agentRemoteLegacy).map((model) => ({ ...model, ...(model.provider === "openai-codex" ? metadata.get(model.id) : {}) }));
 	}
 
 	pi.registerCommand("agent-remote-models", {
@@ -91,6 +109,7 @@ export default function (pi) {
 			if (typeof request.id !== "string" || !request.id.startsWith("agent-remote:")) return;
 			const run = async () => {
 				try {
+					let contextWindowUpdated = false;
 					if (request.action === "select") {
 						const model = ctx.modelRegistry.getAvailable().find((m) => m.provider === request.provider && m.id === request.modelId);
 						if (!model) throw new Error("Model is not available in this account's registry");
@@ -108,11 +127,16 @@ export default function (pi) {
 							throw error;
 						}
 					} else {
+						const before = ctx.model;
+						const previousWindow = before?.contextWindow;
 						await refresh(ctx, !!request.refresh);
+						const current = ctx.model;
+						contextWindowUpdated = !!before && current?.provider === before.provider
+							&& current.id === before.id && current.contextWindow !== previousWindow;
 					}
 					await respond({ type: "response", id: request.id, success: true, data: {
 						models: options(ctx), catalog, atomicModelSelection: true,
-						model: ctx.model, thinkingLevel: pi.getThinkingLevel(),
+						model: ctx.model, thinkingLevel: pi.getThinkingLevel(), contextWindowUpdated,
 					} });
 				} catch (error) {
 					await respond({ type: "response", id: request.id, success: false, error: error.message });

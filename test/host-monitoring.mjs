@@ -35,7 +35,7 @@ async function runner(name, wanted = () => registry.allocationWanted(name)) {
     peer = socket; peers.add(socket);
     socket.on('error', () => {});
     socket.on('close', () => peers.delete(socket));
-    socket.on('data', () => {});
+    socket.on('data', () => socket.write(JSON.stringify({ type: 'hello', protocol: 2, jobId: '42', node: 'node1', expiresAt: Date.now() + 3600_000, sessions: [] }) + '\n'));
   });
   await new Promise(resolve => tcp.listen(0, '127.0.0.1', resolve));
   const host = {

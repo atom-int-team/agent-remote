@@ -68,6 +68,17 @@ for (const target of ["/etc/hostname", "~/reports/a.md", "~"]) {
 }
 
 // ── what still works ───────────────────────────────────────────────────────
+console.log("\nHTML is an explicit file link, never executable transcript markup");
+for (const name of ["explore.html", "explore.HTM"]) {
+  const html = formatText(`[Explore](/home/alice/results/${name})`);
+  check(`${name} is a file link`, html.includes('class="file-link"') && html.includes(`data-path="/home/alice/results/${name}"`), html);
+  check(`${name} does not embed a preview automatically`, !html.includes("<iframe") && !html.includes("file-figure"), html);
+}
+{
+  const html = formatText('<script>window.previewExecuted = true</script>\n\n```html\n<button onclick="alert(1)">Run</button>\n```');
+  check("HTML in prose and fences remains inert", !html.includes("<script") && !html.includes("<button"), html);
+}
+
 console.log("\nordinary links are untouched");
 {
   const html = formatText("see [docs](https://example.org/a?b=1&c=2)");

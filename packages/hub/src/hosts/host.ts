@@ -16,6 +16,7 @@ import type { Forward } from "../ssh.js";
 export type StatusReporter = (state: SessionState, detail: string) => void;
 
 export interface RunnerHandle {
+ expectedIdentity?: {node:string;jobId:string;runtimeId:string;generation:string;ownerPid:number};
 	/** Loopback port on the hub that speaks the runner protocol. */
 	localPort: number;
 	/** Private Unix socket for a runner on this hub; localPort is then 0. */
@@ -33,8 +34,12 @@ export interface HostRunner {
 	 * Bring a runner up if needed and return a local endpoint reaching it.
 	 * Must be idempotent and safe to call concurrently — callers race on
 	 * reconnect. Implementations should reuse an existing allocation.
+	 *
+	 * `probeOnly` is a reconnect nobody asked for: it may rejoin an allocation
+	 * that still exists but must not request one. Runners that never request
+	 * allocations can ignore it.
 	 */
-	ensure(report: StatusReporter): Promise<RunnerHandle>;
+	ensure(report: StatusReporter, opts?: { probeOnly?: boolean }): Promise<RunnerHandle>;
 	/** Drop tunnels. Does NOT kill the runner — sessions are meant to outlive us. */
 	disconnect(): Promise<void>;
 	/**
@@ -148,6 +153,8 @@ export function baseChildEnv(config: HostConfig, deps: RunnerHostDeps, session: 
  * allocation as a co-tenancy defence: the child's environment is fixed when it
  * spawns, and a fresh port on every reconnect would leave live children holding
  * a URL that no longer resolves.
+ * For reverse transport these forwards end on the login node; runner.py owns
+ * the additional hop to stable, per-runner ports on the compute node.
  *
  * Each is asked for ONLY when it would be used. `ExitOnForwardFailure=yes`
  * (ssh.ts) is unforgiving: a port already taken on the far side — a second hub,
@@ -182,8 +189,10 @@ export function egressForwards(deps: RunnerHostDeps): Forward[] {
  * Only forwards make it a problem — with none requested there is nothing to
  * collide, and the overlap is kept.
  */
-export function handoverNeedsGap(previousNode: string | undefined, nextNode: string, deps: RunnerHostDeps): boolean {
-	if (!previousNode || previousNode !== nextNode) return false;
+export function handoverNeedsGap(previousNode: string | undefined, nextNode: string, deps: RunnerHostDeps, transport?: HostConfig["transport"]): boolean {
+	// Reverse transport publishes the services on the same LOGIN node even
+	// when the replacement runs on a different compute node.
+	if (!previousNode || (transport !== "reverse" && previousNode !== nextNode)) return false;
 	return egressForwards(deps).length > 0;
 }
 

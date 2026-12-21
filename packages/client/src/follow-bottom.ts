@@ -31,6 +31,8 @@ const EPSILON = 2;
  * short the drag.
  */
 const RESUME_PX = 24;
+/** A wheel burst or native fling can keep delivering motion after the tap. */
+const MOMENTUM_QUIET_MS = 140;
 
 export class FollowBottom {
 	private following = true;
@@ -40,12 +42,37 @@ export class FollowBottom {
 	/** A pointer is down inside the transcript: the reader owns the scroll. */
 	private held = false;
 	private listeners = new AbortController();
+	private resize?: ResizeObserver;
+	private resizeFrame?: number;
+	private jumpFrame?: number;
+	private unlockTimer?: number;
+	private lastScrollAt = -Infinity;
+	private lastWheelAt = -Infinity;
+	private lastWheelDelta = 0;
 
-	constructor(private el: HTMLElement) {
+	constructor(private el: HTMLElement, composer?: HTMLElement, private onScrollUp?: () => void) {
 		const { signal } = this.listeners;
 		this.lastTop = el.scrollTop;
 		el.addEventListener("scroll", () => this.onScroll(), { passive: true, signal });
-		el.addEventListener("pointerdown", () => { this.held = true; }, { passive: true, signal });
+		el.addEventListener("pointerdown", () => {
+			this.cancelJump();
+			this.held = true;
+		}, { passive: true, signal });
+		el.addEventListener("wheel", (event) => {
+			const now = performance.now();
+			const delta = event.deltaY;
+			// WheelEvent has no portable momentum phase. A reversal, renewed
+			// acceleration, or a pause gives control back to the reader.
+			const tail = now - this.lastWheelAt <= MOMENTUM_QUIET_MS && Math.sign(delta) === Math.sign(this.lastWheelDelta)
+				&& Math.abs(delta) <= Math.abs(this.lastWheelDelta) + 1;
+			this.lastWheelAt = now;
+			this.lastWheelDelta = delta;
+			if (!tail) this.cancelJump();
+			else if (this.unlockTimer !== undefined) this.unlockAfterMomentum();
+		}, { passive: true, signal });
+		el.addEventListener("keydown", (event) => {
+			if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) this.cancelJump();
+		}, { signal });
 		// The pointer may be lifted anywhere — over the composer, past the edge
 		// of the screen — so the release is watched on the window rather than on
 		// the element that saw it go down, and captured so a stopped event still
@@ -53,16 +80,98 @@ export class FollowBottom {
 		for (const type of ["pointerup", "pointercancel"] as const) {
 			window.addEventListener(type, () => { this.held = false; }, { capture: true, passive: true, signal });
 		}
+		if (composer) {
+			// Reserve the floating footer's actual height, including wrapped chips,
+			// drafts and safe areas. The last line stays above the fade when pinned.
+			this.resize = new ResizeObserver(() => {
+				if (this.resizeFrame !== undefined) cancelAnimationFrame(this.resizeFrame);
+				this.resizeFrame = requestAnimationFrame(() => {
+					this.resizeFrame = undefined;
+					el.style.setProperty("--composer-height", `${composer.getBoundingClientRect().height}px`);
+					composer.style.setProperty("--scrollbar-gutter", `${el.offsetWidth - el.clientWidth}px`);
+					this.pin();
+				});
+			});
+			this.resize.observe(composer, { box: "border-box" });
+			this.resize.observe(el, { box: "border-box" });
+		}
 	}
 
 	/** Drop the listeners when the screen that owns the element is replaced. */
 	dispose(): void {
+		this.cancelJump();
 		this.listeners.abort();
+		this.resize?.disconnect();
+		if (this.resizeFrame !== undefined) cancelAnimationFrame(this.resizeFrame);
 	}
 
 	/** Is the view still tracking the newest output? */
 	get active(): boolean {
 		return this.following;
+	}
+
+	get pointerHeld(): boolean {
+		return this.held;
+	}
+
+	private setFollowing(following: boolean): void {
+		if (this.following === following) return;
+		this.following = following;
+		this.el.toggleAttribute("data-follow-paused", !following);
+	}
+
+	private cancelJump(): void {
+		if (this.jumpFrame !== undefined) cancelAnimationFrame(this.jumpFrame);
+		this.jumpFrame = undefined;
+		clearTimeout(this.unlockTimer);
+		this.unlockTimer = undefined;
+		this.el.removeAttribute("data-jump-scrolling");
+	}
+
+	private unlockAfterMomentum(): void {
+		clearTimeout(this.unlockTimer);
+		this.unlockTimer = window.setTimeout(() => this.cancelJump(), MOMENTUM_QUIET_MS);
+	}
+
+	jumpToLatest(): void {
+		if (this.jumpFrame !== undefined) return;
+		clearTimeout(this.unlockTimer);
+		this.unlockTimer = undefined;
+		// Cancel any native smooth scroll during activation, before the next
+		// frame. During a fling the compositor can also have unconsumed deltas.
+		this.el.scrollTo({ top: this.el.scrollTop, behavior: "instant" });
+		const moving = performance.now() - Math.max(this.lastScrollAt, this.lastWheelAt) < MOMENTUM_QUIET_MS;
+		this.el.toggleAttribute("data-jump-scrolling", moving);
+		const finish = () => {
+			this.jumpFrame = undefined;
+			this.setFollowing(true);
+			this.el.scrollTop = this.el.scrollHeight;
+			this.settle();
+			if (moving) this.unlockAfterMomentum();
+		};
+		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			finish();
+			return;
+		}
+		const duration = 360;
+		const endTime = performance.now() + duration;
+		let previousRemaining = duration;
+		const advance = (now: number) => {
+			const remaining = Math.min(previousRemaining, endTime - now);
+			if (remaining <= 0) {
+				finish();
+				return;
+			}
+			// A prepended history page can shift both the reader and the bottom.
+			// Apply the remaining portion of the ease from their current positions.
+			const bottom = this.el.scrollHeight - this.el.clientHeight;
+			const distance = bottom - this.el.scrollTop;
+			this.el.scrollTop = bottom - distance * (remaining / previousRemaining) ** 3;
+			previousRemaining = remaining;
+			this.settle();
+			this.jumpFrame = requestAnimationFrame(advance);
+		};
+		this.jumpFrame = requestAnimationFrame(advance);
 	}
 
 	/**
@@ -74,8 +183,10 @@ export class FollowBottom {
 	 * for it happened somewhere other than the transcript.
 	 */
 	pin(force = false): void {
-		if (force) this.following = true;
-		else if (!this.following || this.held) return;
+		if (force) {
+			this.cancelJump();
+			this.setFollowing(true);
+		} else if (!this.following || this.held || this.jumpFrame !== undefined) return;
 		this.el.scrollTop = this.el.scrollHeight;
 		this.written = this.el.scrollTop;
 		this.lastTop = this.written;
@@ -102,7 +213,18 @@ export class FollowBottom {
 		const movedUp = top < this.lastTop - EPSILON;
 		this.lastTop = top;
 		if (ours) return;
-		if (movedUp) this.following = false;
-		else if (this.el.scrollHeight - top - this.el.clientHeight <= RESUME_PX) this.following = true;
+		const remaining = this.el.scrollHeight - top - this.el.clientHeight;
+		if (this.jumpFrame !== undefined) return;
+		// A touch offset already queued on the compositor can be reported once
+		// after an instant jump. Consume it before paint while the surface is locked.
+		if (this.unlockTimer !== undefined) {
+			if (remaining > EPSILON) this.pin();
+			return;
+		}
+		this.lastScrollAt = performance.now();
+		if (remaining <= EPSILON) this.setFollowing(true);
+		else if (movedUp) this.setFollowing(false);
+		else if (remaining <= RESUME_PX) this.setFollowing(true);
+		if (movedUp) this.onScrollUp?.();
 	}
 }

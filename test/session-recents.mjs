@@ -113,9 +113,10 @@ const fakeLog = (item) => ({
 });
 const logs = new Map(sessions.map((item) => [item.sessionId, fakeLog(item)]));
 let logListener;
+let rosterListener;
 const registry = {
   subscribe: (listener) => { logListener = listener; return () => {}; },
-  subscribeRoster: () => () => {},
+  subscribeRoster: (listener) => { rosterListener = listener; return () => {}; },
   hostRoster: () => ({ hosts: ["lab", "site2"], historyHosts: ["lab", "site2"], historyAgents: { lab: "codex", site2: "codex" }, historySources: [{ host: "lab", agent: "codex" }, { host: "lab", agent: "pi" }, { host: "site2", agent: "codex" }], hostAgents: { lab: ["pi", "codex", "claude-code"], site2: ["codex"] }, defaultAgents: { lab: "pi", site2: "codex" } }),
   hostStatuses: () => hostStatuses,
   list: () => sessions,
@@ -186,9 +187,15 @@ await page.keyboard.press("Escape");
 // Agent and host are one control on the Recents heading rather than two
 // selects on a row of their own — the row was the width of the column, spent
 // permanently on saying "All agents / All hosts".
+const chooseFilter = async (target, kind, name) => {
+  await target.locator(`[data-recent-filter="${kind}"]`).click();
+  await target.getByRole("button", { name, exact: true }).click();
+};
 const pickFilter = async (target, name) => {
   await target.locator("#recent-filter").click();
-  await target.getByRole("menuitem", { name, exact: true }).click();
+  const kind = ["Codex", "All agents"].includes(name) ? "agent" : "host";
+  await chooseFilter(target, kind, name);
+  await target.keyboard.press("Escape");
 };
 check("the filters do not take a row from the conversations", (await page.locator("#recent-filters").count()) === 0);
 check("and read as an icon while nothing is filtered", await page.locator("#recent-filter").getAttribute("data-on") === "false");
@@ -198,10 +205,8 @@ check("agent filtering reveals matching children independently", await page.loca
 // explain it, is what hiding the filters could have cost.
 check("an active filter says so in words", await page.locator("#recent-filter").innerText() === "Codex" && await page.locator("#recent-filter").getAttribute("data-on") === "true");
 check("and says so to a screen reader too", (await page.locator("#recent-filter").getAttribute("aria-label")).includes("Codex"));
-await page.locator("#chat-search").fill("delegated");
-check("search respects the agent filter", (await page.locator(".session-open").count()) === 1);
 await pickFilter(page, "site2");
-check("host filtering composes with search and agent", (await page.locator(".session-open").count()) === 0 && await page.getByText("No chats match these filters.").isVisible());
+check("host filtering composes with agent", (await page.locator(".session-open").count()) === 0 && await page.getByText("No chats match these filters.").isVisible());
 check("both filters are named at once", await page.locator("#recent-filter").innerText() === "Codex · site2");
 // The two share one narrow row, and the sidebar is resizable. A caption that
 // fits must be shown whole; one that cannot must be the half that gives way,
@@ -223,21 +228,43 @@ const crowded = await headingFit();
 check("and a caption without room truncates rather than crowding the heading",
   crowded.captionClipped && !crowded.headingClipped && !crowded.overlaps, JSON.stringify(crowded));
 await pickFilter(page, "All hosts");
-await page.locator("#chat-search").fill("");
 await pickFilter(page, "All agents");
+await page.locator("#recent-filter").click();
+check("filters use a compact two-field dialog", await page.getByRole("dialog", { name: "Filter chats" }).isVisible() && await page.locator(".filter-menu").evaluate(el => el.getBoundingClientRect().height < 160));
+check("reset is disabled when filters are clear", await page.locator("[data-reset-filters]").isDisabled());
+await chooseFilter(page, "agent", "Codex");
+await chooseFilter(page, "host", "site2");
+check("both filters can change without reopening the popover", await page.locator("#recent-filter").innerText() === "Codex · site2");
+await page.locator("[data-reset-filters]").click();
+check("Reset clears both fields and the active summary", (await page.locator('[data-recent-filter="agent"]').innerText()).includes("All agents") && (await page.locator('[data-recent-filter="host"]').innerText()).includes("All hosts") && await page.locator("#recent-filter").getAttribute("data-on") === "false");
+await page.locator('[data-recent-filter="host"]').focus();
+await page.keyboard.press("Tab");
+check("Tab stays inside the filter popover", await page.locator('[data-recent-filter="agent"]').evaluate(el => document.activeElement === el));
+if (SHOTS) await page.screenshot({ animations: "disabled", path: join(SHOTS, "desktop-filters.png") });
+await page.locator('[data-recent-filter="agent"]').click();
+check("custom options mark the selected value with a check", await page.getByRole("button", { name: "All agents", exact: true }).getAttribute("aria-pressed") === "true" && await page.locator('.filter-option[aria-pressed="true"] .ui-icon').count() === 1);
+if (SHOTS) await page.screenshot({ animations: "disabled", path: join(SHOTS, "desktop-filter-options.png") });
+await page.keyboard.press("End");
+check("keyboard navigation reaches the last option", await page.locator(".filter-option").last().evaluate(el => document.activeElement === el));
+await page.keyboard.press("Escape");
+check("Escape returns from options to fields", await page.locator('[data-recent-filter="agent"]').isVisible());
+await page.keyboard.press("Escape");
+check("Escape closes filters and restores trigger focus", !(await page.locator(".filter-menu").isVisible()) && await page.locator("#recent-filter").evaluate(el => document.activeElement === el));
 check("clearing both returns the button to an icon", await page.locator("#recent-filter").getAttribute("data-on") === "false" && await page.locator("#recent-filter").innerText() === "");
-check("dates group shared history", await page.locator("#list .date-heading").allTextContents().then((headings) => headings.includes("Today") && headings.includes("Earlier")));
+check("all dates appear directly in Recents", await page.locator("#list .date-heading").count() === 0 && await page.locator(`[data-id="${ids.archived}"]`).isVisible() && await page.locator(`[data-id="${ids.codexAnswered}"]`).isVisible());
+check("search sits beside the sidebar toggle without an inline field", await page.locator("#chat-search").count() === 0 && await page.locator("#search-chats").evaluate((el) => el.nextElementSibling.matches("[data-toggle-sidebar]")));
+await page.locator("#search-chats").click();
+check("search opens Browse history and focuses its field", await page.locator("#history-search").evaluate((el) => document.activeElement === el));
+await page.locator("#history-search").fill("no matching conversation");
+check("history search leaves Recents visible", await page.locator(`[data-id="${ids.parent}"]`).isVisible());
+await page.locator("#history-search").fill("");
+await page.locator("#new").click();
+await page.keyboard.press("Control+k");
+check("the search shortcut opens history and focuses its field", await page.locator("#history-search").evaluate((el) => document.activeElement === el));
+await page.locator("#new").click();
 
-console.log("\nCOLLAPSIBLE GROUPS");
+console.log("\nCOLLAPSIBLE RECENTS");
 const toggle = (key) => page.locator(`[data-collapse="${key}"]`);
-const arrow = (target) => target.locator(".section-chevron").evaluate((el) => getComputedStyle(el).transform);
-const openArrow = await arrow(toggle("recent:Today"));
-await toggle("recent:Today").click();
-check("Today closes with a changed arrow and exposed state", await toggle("recent:Today").getAttribute("aria-expanded") === "false" && await arrow(toggle("recent:Today")) !== openArrow && !(await page.locator("#recent-today-rows").isVisible()));
-check("collapsing a date keeps the other dates visible", await page.locator("#recent-yesterday-rows").isVisible() && await page.locator("#recent-earlier-rows").isVisible());
-await page.locator("#chat-search").fill("allocation");
-await page.locator("#chat-search").fill("");
-check("repainting search results keeps a date collapsed", await toggle("recent:Today").getAttribute("aria-expanded") === "false");
 await toggle("recents").click();
 check("Recents closes its filter and list", !(await page.locator("#recent-filter").isVisible()) && !(await page.locator("#list").isVisible()));
 await page.locator("#hosts-nav").click();
@@ -246,14 +273,7 @@ await page.waitForSelector('[data-collapse="recents"]');
 check("Recents collapse survives reload", await toggle("recents").getAttribute("aria-expanded") === "false" && !(await page.locator("#list").isVisible()));
 check("the Hosts card is a glance, and does not reopen itself on reload", (await page.locator("#hosts-sheet").count()) === 0);
 await toggle("recents").click();
-check("reopening Recents preserves collapsed dates", await toggle("recent:Today").getAttribute("aria-expanded") === "false");
-await toggle("recent:Today").click();
-for (const day of ["Yesterday", "Earlier"]) {
-  await toggle(`recent:${day}`).click();
-  check(`${day} collapses independently`, !(await page.locator(`#recent-${day.toLowerCase()}-rows`).isVisible()) && await page.locator("#recent-today-rows").isVisible());
-  await toggle(`recent:${day}`).press("Enter");
-  check(`${day} reopens from the keyboard`, await page.locator(`#recent-${day.toLowerCase()}-rows`).isVisible());
-}
+check("reopening Recents shows old and new chats together", await page.locator(`[data-id="${ids.parent}"]`).isVisible() && await page.locator(`[data-id="${ids.archived}"]`).isVisible());
 
 console.log("\nNEW CHAT");
 check("the default agent comes from the host configuration", (await page.locator("#agent-value").innerText()) === "Pi");
@@ -403,7 +423,7 @@ check("the read cursor persists on this browser", await page.evaluate((sessionId
   return marks[sessionId] === 20;
 }, ids.unread));
 
-await page.locator('.rail-item[data-section="codex"]').click();
+await page.locator('#search-chats').click();
 await page.waitForSelector(`[data-thread="${ids.codexSaved}"]`);
 console.log("\nSHARED HISTORY BROWSER");
 await toggle("history:Today").click();
@@ -469,9 +489,7 @@ await toggle("recents").click();
 check("collapsing Recents preserves the open conversation and draft", (await page.locator("#input").inputValue()).includes("Keep this draft"));
 if (SHOTS) await page.screenshot({ animations: "disabled", path: join(SHOTS, "desktop-collapsed-recents.png") });
 await toggle("recents").click();
-await toggle("recent:Yesterday").click();
 if (SHOTS) await page.screenshot({ animations: "disabled", path: join(SHOTS, "desktop-conversation.png") });
-await toggle("recent:Yesterday").click();
 await page.emulateMedia({ colorScheme: "dark" });
 check("dark mode retains readable contrast surfaces", await page.evaluate(() => getComputedStyle(document.body).backgroundColor === "rgb(32, 32, 30)"));
 if (SHOTS) await page.screenshot({ animations: "disabled", path: join(SHOTS, "desktop-dark.png") });
@@ -490,26 +508,61 @@ check("the sidebar opens as a drawer with an inert background", await phone.loca
 check("phone action buttons stay unboxed", await phone.locator(`[data-session-menu="${ids.connected}"]`).evaluate((el) => getComputedStyle(el, "::before").backgroundColor === "rgba(0, 0, 0, 0)"));
 check("phone rows and actions retain touch targets", await phone.locator(`[data-session-menu="${ids.connected}"]`).evaluate((el) => el.getBoundingClientRect().width >= 44 && el.getBoundingClientRect().height >= 44));
 check("the filter control remains touch-sized", await phone.locator("#recent-filter").evaluate((el) => el.getBoundingClientRect().width >= 44 && el.getBoundingClientRect().height >= 44));
+await phone.locator("#recent-filter").tap();
+check("phone filters keep touch-sized fields", await phone.locator(".filter-field").evaluateAll(fields => fields.every(el => el.getBoundingClientRect().height >= 44)));
+if (SHOTS) await phone.screenshot({ animations: "disabled", path: join(SHOTS, "phone-filters.png") });
+await phone.locator('[data-recent-filter="agent"]').tap();
+if (SHOTS) await phone.screenshot({ animations: "disabled", path: join(SHOTS, "phone-filter-options.png") });
+await phone.getByRole("button", { name: "Back to filters" }).tap();
+await chooseFilter(phone, "agent", "Codex");
+await phone.locator("[data-reset-filters]").tap();
+await phone.keyboard.press("Escape");
+check("dismissing phone filters leaves the drawer open", await phone.locator("#sidebar-backdrop").isVisible());
 await phone.locator("#hosts-nav").click();
 check("host details are available on a phone", await phone.getByText("cnode21", { exact: false }).isVisible());
 await phone.keyboard.press("Escape");
-await phone.locator('[data-collapse="recent:Today"]').tap();
-check("phone date headings toggle with a touch-sized target", !(await phone.locator("#recent-today-rows").isVisible()) && await phone.locator('[data-collapse="recent:Today"]').evaluate((el) => el.getBoundingClientRect().height >= 44));
-await phone.locator('[data-collapse="recent:Today"]').tap();
+await phone.locator("#search-chats").tap();
+check("phone search opens history, focuses the field and closes the drawer", await phone.locator("#history-search").evaluate((el) => document.activeElement === el) && !(await phone.locator("#sidebar-backdrop").isVisible()));
+await phone.locator("#detail-region [data-toggle-sidebar]").click();
+await phone.locator("#search-chats").tap();
+check("search also dismisses the drawer when history is already open", await phone.locator("#history-search").evaluate((el) => document.activeElement === el) && !(await phone.locator("#sidebar-backdrop").isVisible()));
+await phone.locator("#detail-region [data-toggle-sidebar]").click();
 await phone.locator(`[data-session-menu="${ids.connected}"]`).tap();
 check("the phone action menu appears above the drawer", await phone.getByRole("menuitem", { name: "Rename", exact: true }).isVisible() && await phone.locator(".session-context-menu").evaluate((el) => {
   const r = el.getBoundingClientRect();
   return el.contains(document.elementFromPoint(r.left + 10, r.top + 10));
 }));
 if (SHOTS) await phone.screenshot({ animations: "disabled", path: join(SHOTS, "phone-actions.png") });
+const menuAnchor = await phone.locator(`[data-session-menu="${ids.connected}"]`).elementHandle();
+sessions.find(session => session.sessionId === ids.working).title = "Renamed from another device";
+rosterListener();
+await phone.getByText("Renamed from another device", { exact: true }).waitFor();
+check("another chat can update while the selected chat's action menu stays open",
+  await menuAnchor.evaluate(el => el.isConnected) && await phone.getByRole("menuitem", { name: "Rename", exact: true }).isVisible());
 await phone.keyboard.press("Escape");
 check("closing a phone action menu leaves the drawer open", await phone.locator("#sidebar-backdrop").isVisible());
+check("Escape returns focus to the same action button after a roster push", await menuAnchor.evaluate(el => document.activeElement === el));
+await phone.locator(`[data-session-menu="${ids.connected}"]`).tap();
+const connected = sessions.find(session => session.sessionId === ids.connected);
+connected.busy = true;
+rosterListener();
+await phone.locator(`[data-id="${ids.connected}"] .status-working`).waitFor();
+check("a menu with obsolete actions closes when its own session starts working", await phone.getByRole("menuitem", { name: "Archive" }).count() === 0);
+connected.busy = false;
+rosterListener();
+await phone.locator(`[data-id="${ids.connected}"] .status-connected`).waitFor();
 if (SHOTS) await phone.screenshot({ animations: "disabled", path: join(SHOTS, "phone-sidebar.png") });
 await phone.locator(`[data-id="${ids.connected}"]`).click();
 await phone.waitForSelector("#input");
 check("choosing a chat closes the drawer", await phone.locator("#detail-region").evaluate((el) => !el.inert) && !(await phone.locator("#sidebar-backdrop").isVisible()));
+const hiddenList = await phone.locator("#list").innerHTML();
+connected.title = "Renamed with drawer closed";
+rosterListener();
+await phone.locator("#detail-region .topbar").getByText(connected.title, { exact: true }).waitFor();
+check("a roster push updates the chat without rebuilding the hidden drawer", await phone.locator("#list").innerHTML() === hiddenList);
 await phone.locator("#input").fill("Phone draft");
 await phone.locator("#detail-region [data-toggle-sidebar]").click();
+check("the drawer shows the latest roster as soon as it opens", await phone.locator(`[data-id="${ids.connected}"] .session-title`).innerText() === connected.title);
 await phone.waitForTimeout(200);
 await phone.locator("#sidebar-backdrop").click({ position: { x: 380, y: 100 } });
 check("dismissal preserves the open chat and draft", (await phone.locator("#input").inputValue()) === "Phone draft");
@@ -520,7 +573,7 @@ await phone.setViewportSize({ width: 390, height: 460 });
 check("composer follows a reduced viewport", await phone.locator(".composer-box").evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight));
 await phone.setViewportSize({ width: 390, height: 844 });
 await phone.locator("#detail-region [data-toggle-sidebar]").click();
-await phone.locator('[data-section="codex"]').click();
+await phone.locator('#search-chats').click();
 await phone.waitForSelector(".history-row");
 check("history uses the full phone width", await phone.locator("#detail-region").evaluate((el) => !el.inert && el.getBoundingClientRect().width === innerWidth));
 check("phone history wraps the complete title, including long filenames", await fullHistoryTitleFits(phone));

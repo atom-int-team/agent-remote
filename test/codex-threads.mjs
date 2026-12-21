@@ -42,8 +42,8 @@ function rollout(fileName, { id, cwd, prompts, answers = [], work = [], age = 0,
     if (work[i]) {
       const callId = `call-${i}`;
       lines.push({ ordinal: ordinal++, type: "response_item", payload: { type: "message", role: "assistant", phase: "commentary", content: [{ type: "output_text", text: work[i].commentary }] } });
-      lines.push({ ordinal: ordinal++, type: "response_item", payload: { type: "custom_tool_call", call_id: callId, name: "shell" } });
-      lines.push({ ordinal: ordinal++, type: "response_item", payload: { type: "custom_tool_call_output", call_id: callId, output: work[i].output } });
+      lines.push({ ordinal: ordinal++, timestamp: "2026-08-19T10:00:10Z", type: "response_item", payload: { type: "custom_tool_call", call_id: callId, name: "shell" } });
+      lines.push({ ordinal: ordinal++, timestamp: "2026-08-19T10:01:32Z", type: "response_item", payload: { type: "custom_tool_call_output", call_id: callId, output: work[i].output } });
     }
     if (answers[i]) {
       lines.push({ ordinal: ordinal++, type: "event_msg", payload: { type: "item_completed", item: { id: `i${i}`, type: "agent_message", text: answers[i] } } });
@@ -166,6 +166,7 @@ console.log("\nTAIL PAGING");
     newest.entries.length === 3 && newest.entries.map((e) => e.seq).join(",") === [...newest.entries].sort((a, b) => a.seq - b.seq).map((e) => e.seq).join(","));
   const summary = newest.entries.find((entry) => entry.kind === "steps");
   check("Codex commentary stays inline and only commands are counted", summary?.count === 1 && summary.commandCount === 1 && JSON.stringify(newest).includes("private progress") && !JSON.stringify(newest).includes("private tool output"), JSON.stringify(summary));
+  check("the collapsed group preserves the recorded start and end", summary?.endedAt - summary?.ts === 82_000);
   const detail = run("--steps", id, "--from", String(summary.from), "--through", String(summary.through), "--limit", "20");
   check("only tool output needs the tapped range", detail.entries.every((entry) => entry.kind === "tool") && detail.entries.some((entry) => entry.text.includes("private tool output")), detail.entries.map((entry) => entry.kind).join(","));
   // A group too large for the budget keeps its newest rows, the same end the

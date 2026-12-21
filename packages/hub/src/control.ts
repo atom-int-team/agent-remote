@@ -19,6 +19,7 @@
  * See docs/agent-control-plane.md.
  */
 
+import type { Notifier } from "./notify.js";
 import { randomUUID } from "node:crypto";
 import { DelegationScheduler } from "./delegation.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -66,6 +67,7 @@ export interface ControlOptions {
 	 * tries three spellings before giving up.
 	 */
 	watches?: WatchRegistry;
+	notifier?: Pick<Notifier, "deliver">;
 	log: (msg: string) => void;
 }
 
@@ -78,7 +80,10 @@ export interface ControlServer {
 export function createControlServer(opts: ControlOptions): ControlServer {
 	const { config, registry, watches, log } = opts;
 	const settings = config.agentControl;
-	const scheduler = new DelegationScheduler(registry, config, log);
+	const scheduler = new DelegationScheduler(registry, config, log, opts.notifier);
+	// What the registry counts as "still waiting on something" when a turn ends
+	// with no outcome — the same watches that refuse a premature "completed".
+	registry.setDependencyProbe((sessionId) => watches?.list({ sessionId }).some((w) => w.sink === `session:${sessionId}`) ?? false);
 	let admission: Promise<unknown> = Promise.resolve();
 
 	const server = createServer((req, res) => {
@@ -141,7 +146,14 @@ export function createControlServer(opts: ControlOptions): ControlServer {
 			case "session_hello":
 				registry.recordWorkflowVersion(caller.sessionId, String(request.version).slice(0, 80));
 				log(`[workflow] ${caller.sessionId.slice(0, 8)} extension=${String(request.version).slice(0, 80)}`);
-				return { ok: true, op: "session_hello", version: "2026-09-17.1" };
+				return { ok: true, op: "session_hello", version: "2026-09-17.1", needsTitle: registry.needsGeneratedTitle(caller.sessionId) };
+			case "session_set_title": {
+				if (typeof request.title !== "string" || !request.title.trim()) {
+					throw new ControlError("bad_request", 400, "title must be a nonempty string");
+				}
+				if ("sessionId" in request) throw new ControlError("bad_request", 400, "session_set_title only names the calling session; omit sessionId");
+				return { ok: true, op: "session_set_title", ...registry.setGeneratedTitle(caller.sessionId, request.title) };
+			}
 			case "sessions_list":
 				return { ok: true, op: "sessions_list", sessions: registry.subtree(caller.sessionId).map((s) => s.summary()) };
 
@@ -166,7 +178,8 @@ export function createControlServer(opts: ControlOptions): ControlServer {
 				const message = String(request.message ?? "").trim();
 				if (!message) throw new ControlError("bad_request", 400, "message is empty");
 				if (registry.isBusy(target.meta.sessionId)) {
-					registry.setTask(target.meta.sessionId, { status: "running" });
+					// New instructions mid-turn supersede anything reported so far in it.
+					registry.setTask(target.meta.sessionId, { status: "running", summary: undefined, artifacts: undefined, remainingWork: undefined });
 					const pending = registry.prompt(target.meta.sessionId, message);
 					const watchId = autoWatch(target.meta.sessionId, caller, request.watch);
 					await pending;
@@ -184,9 +197,7 @@ export function createControlServer(opts: ControlOptions): ControlServer {
 				if (!summary || summary.length > 8000) throw new ControlError("bad_request", 400, "Supply a summary of 1–8000 characters");
 				if (request.artifacts && (!Array.isArray(request.artifacts) || request.artifacts.length > 50 || request.artifacts.some(x => typeof x !== "string" || x.length > 2000))) throw new ControlError("bad_request", 400, "Invalid artifact paths");
 				if (request.status === "completed") {
-					const pending = registry.children(caller.sessionId).some(s => registry.isBusy(s.meta.sessionId) || s.meta.pendingPrompt || s.meta.task?.status === "waiting");
-					const dependencies = watches?.list({ sessionId: caller.sessionId }).some(w => w.sink === `session:${caller.sessionId}`);
-					if (pending || dependencies) throw new ControlError("bad_request", 400, "Work is still pending. Wait for dependencies or report a partial result with remainingWork.");
+					if (registry.hasPendingDependencies(caller.sessionId)) throw new ControlError("bad_request", 400, "Work is still pending. Wait for dependencies or report a partial result with remainingWork.");
 				}
 				const task = registry.setTask(caller.sessionId, { status: request.status, summary, artifacts: request.artifacts, remainingWork: String(request.remainingWork ?? "").slice(0, 8000) || undefined });
 				return { ok: true, op: "session_result", task };
@@ -346,6 +357,7 @@ export function createControlServer(opts: ControlOptions): ControlServer {
 			pendingPrompt: task,
 			cwd: request.cwd,
 			title: request.title ?? titleFromPrompt(task),
+			titleSource: request.title ? "parent" : "fallback",
 			parentId: caller.sessionId,
 			createdBy: "agent",
 			agent,

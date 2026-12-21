@@ -23,6 +23,7 @@
  */
 
 import { escapeHtml, formatText } from "./markdown.js";
+import { copyButton } from "../clipboard.js";
 import type { AssistantItem, Item, StepsItem, TextBlock, ToolItem, ToolReference } from "./transcript.js";
 import type { SessionSummary } from "../transport.js";
 import { activityLabel, isCommand, toolLabel } from "./activity.js";
@@ -41,9 +42,33 @@ interface Row {
 	 * session knows better, so it says.
 	 */
 	live?: boolean;
+	caption?: ActivityCaption;
 }
 
-type Node = Item | Row;
+interface ActivityCaption {
+	label: string;
+	live: boolean;
+	holdUntil: number;
+	outgoing?: string;
+	fadeAt: number;
+}
+
+interface PresentedAssistant extends AssistantItem {
+	/** For split messages, only the last answer segment owns the copy action. */
+	replySource?: AssistantItem | null;
+}
+
+const replyTimeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const replyDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeStyle: "short" });
+
+function replyTime(timestamp?: number): string {
+	if (timestamp === undefined || timestamp <= 0) return "";
+	const date = new Date(timestamp);
+	if (!Number.isFinite(date.getTime())) return "";
+	return `<time datetime="${date.toISOString()}" title="${escapeHtml(replyDateFormat.format(date))}">${escapeHtml(replyTimeFormat.format(date))}</time>`;
+}
+
+type Node = Exclude<Item, AssistantItem> | PresentedAssistant | Row;
 
 interface Rendered {
 	el: HTMLElement;
@@ -79,10 +104,36 @@ type SessionLookup = (id: string) => SessionSummary | undefined;
  */
 const SPIN_MS = 700;
 const PULSE_MS = 1200;
+const SWEEP_MS = 1800;
+const COMMAND_HOLD_MS = 750;
+const CAPTION_FADE_MS = 180;
 const GROUP_CHEVRON = '<svg class="group-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>';
 
 function spinner(now: number): string {
 	return `<span class="spinner" aria-hidden="true" style="animation-delay:-${now % SPIN_MS}ms"></span>`;
+}
+
+function sweepAttributes(now: number): string {
+	return ` data-sweep style="--sweep-duration:${SWEEP_MS}ms;--phase:-${now % SWEEP_MS}ms"`;
+}
+
+/** Keep only the displayed label through a quick handoff. Events, output and controls update immediately. */
+function nextCaption(info: GroupInfo, previous: ActivityCaption | undefined, now: number): ActivityCaption | undefined {
+	if (!info.running && !previous) return;
+	if (previous?.label === info.label && previous.live === info.running) {
+		return info.running || now < previous.fadeAt + CAPTION_FADE_MS ? previous : undefined;
+	}
+	// While a command is being held, coalesce intermediate statuses into the
+	// latest destination, keeping the original deadline even if the turn ends.
+	const redirect = previous?.outgoing !== undefined && previous.holdUntil === 0 && now < previous.fadeAt + CAPTION_FADE_MS;
+	const fadeAt = redirect ? previous.fadeAt : Math.max(now, previous?.holdUntil ?? 0);
+	const outgoing = redirect ? previous.outgoing : previous?.label;
+	return {
+		label: info.label, live: info.running,
+		outgoing: outgoing === info.label ? undefined : outgoing,
+		fadeAt,
+		holdUntil: info.command ? fadeAt + COMMAND_HOLD_MS : 0,
+	};
 }
 
 export class TranscriptView {
@@ -170,6 +221,12 @@ export class TranscriptView {
 		this.expanded.clear();
 	}
 
+	replyText(id: string): string | undefined {
+		const node = this.rendered.get(id)?.node;
+		if (node?.kind !== "assistant" || !node.done || node.replySource === null) return;
+		return (node.replySource ?? node).blocks.filter(block => block.type === "text").map(block => block.text).join("\n\n");
+	}
+
 	/** Open a group whose body arrived asynchronously after its first tap. */
 	expand(id: string): void {
 		this.expanded.add(id);
@@ -199,6 +256,8 @@ export class TranscriptView {
 	render(items: Item[], busy = false): void {
 		this.now = Date.now();
 		const nodes = group(items, busy);
+		const previousLive = this.nodes.findLast(node => node.kind === "row" && node.live);
+		const transfer = previousLive?.kind === "row" && !nodes.some(node => node.id === previousLive.id) ? previousLive : undefined;
 		this.nodes = nodes;
 		// Only one turn is ever in flight, so a running work row anywhere in the
 		// list belongs to the same turn as any live assistant row beside it.
@@ -208,6 +267,13 @@ export class TranscriptView {
 
 		for (const node of nodes) {
 			seen.add(node.id);
+			if (node.kind === "row") {
+				const prior = this.rendered.get(node.id)?.node;
+				// The first tool can replace the thinking placeholder with a new row id.
+				const previous = prior?.kind === "row" ? prior.caption
+					: node.live && transfer && startOf(node) === startOf(transfer) ? transfer.caption : undefined;
+				if (node.live || previous) node.caption = nextCaption(describe(node), previous, this.now);
+			}
 			const signature = this.signatureOf(node);
 			const clocks = clocksOf(node, this.now, this.expanded, this.turnNarrated);
 			let entry = this.rendered.get(node.id);
@@ -439,10 +505,18 @@ export class TranscriptView {
 
 	private htmlOf(node: Node): string {
 		if (node.kind === "steps") return stepsBody(node, this.expanded, this.now, this.getSession);
-		if (node.kind !== "row") return bodyOf(node, this.expanded, this.now, this.getSession, { liveMarker: !this.turnNarrated }) + this.relatedActions(node);
+		if (node.kind !== "row") {
+			const footer = node.kind === "assistant" && node.done && node.replySource !== null && node.blocks.some(block => block.type === "text" && block.text.trim())
+				? `<div class="reply-actions">${copyButton("reply")}${replyTime(node.replyAt)}</div>` : "";
+			return bodyOf(node, this.expanded, this.now, this.getSession, { liveMarker: !this.turnNarrated }) + this.relatedActions(node) + footer;
+		}
 		const open = this.expanded.has(node.id);
 		const info = describe(node);
-		const icon = info.running ? spinner(this.now) : info.failed ? "!" : "";
+		const icon = !info.running && info.failed ? "!" : "";
+		const caption = node.caption;
+		const now = Date.now(); // A user can expand this row long after the last render tick.
+		const outgoing = caption && now < caption.fadeAt + CAPTION_FADE_MS ? caption.outgoing : undefined;
+		const transition = outgoing && caption ? ` data-changing style="--fade-delay:${caption.fadeAt - now}ms;--fade-duration:${CAPTION_FADE_MS}ms"` : "";
 		const children = open
 			? node.items
 					.map(
@@ -459,9 +533,10 @@ export class TranscriptView {
 			? `<span class="elapsed" data-clock="${escapeHtml(node.id)}">(${elapsedText(this.now - startOf(node))})</span>`
 			: "";
 		return `
-			<button class="group-head" type="button" data-disclosure-id="${escapeHtml(node.id)}" aria-expanded="${open}">
+			<button class="group-head" type="button" data-disclosure-id="${escapeHtml(node.id)}" aria-expanded="${open}"${transition}>
 				${icon ? `<span class="group-icon" aria-hidden="true">${icon}</span>` : ""}
-				<span class="group-copy"><span class="group-label">${escapeHtml(info.label)}</span>${clock}</span>
+				<span class="group-copy"${info.running ? sweepAttributes(now) : ""}><span class="group-label">${escapeHtml(info.label)}</span>${clock}</span>
+				${outgoing ? `<span class="activity-outgoing" aria-hidden="true"><span${sweepAttributes(now)}>${escapeHtml(outgoing)}</span></span>` : ""}
 				<span class="group-summary">${escapeHtml(info.summary)}</span>
 				${GROUP_CHEVRON}
 			</button>
@@ -482,11 +557,14 @@ export class TranscriptView {
 		if (node.kind === "tool") return signatureOfItem(node, this.expanded.has(node.id)) + childLinks([node], this.getSession);
 		// The live marker is decided from the row's NEIGHBOURS, so it can change
 		// while the row itself has not: a group finishing hands the spinner back.
-		if (node.kind === "assistant") return `${signatureOfItem(node, this.expanded.has(node.id))}:live${this.turnNarrated ? 0 : 1}:${this.relatedActions(node)}`;
+		if (node.kind === "assistant") {
+			const liveMarker = !this.turnNarrated && assistantNarrates(node);
+			return `${signatureOfItem(node, this.expanded.has(node.id))}:live${liveMarker}:${this.relatedActions(node)}`;
+		}
 		if (node.kind !== "row") return signatureOfItem(node, this.expanded.has(node.id));
 		const info = describe(node);
 		const items = workItems(node.items);
-		const head = `g:${this.expanded.has(node.id)}:${node.items.length}:${info.running}:${info.errors}:${info.failed}:${info.label}:${info.summary}:${childLinks(items, this.getSession)}:${this.relatedActions(node)}`;
+		const head = `g:${this.expanded.has(node.id)}:${node.items.length}:${info.running}:${info.errors}:${info.failed}:${info.label}:${info.summary}:${node.caption?.fadeAt ?? ""}:${childLinks(items, this.getSession)}:${this.relatedActions(node)}`;
 		// While collapsed, streaming output inside the group changes nothing on
 		// screen — leaving it out of the signature keeps the card from redrawing.
 		if (!this.expanded.has(node.id)) return head;
@@ -557,7 +635,7 @@ function group(items: Item[], busy = false): Node[] {
 		if (!first) return;
 		// An isolated note can show its preview directly. Longer sequences get
 		// one activity disclosure; the live sequence always owns a status row.
-		if (!live && steps.every(isSettledThinking) && countThoughts(steps) < 2) nodes.push(...steps);
+		if (!live && !steps.some(item => item.kind === "assistant" && item.nativeActivity) && steps.every(isSettledThinking) && countThoughts(steps) < 2) nodes.push(...steps);
 		else nodes.push({ kind: "row", id: first.kind === "steps" ? first.id : `g${first.id}`, items: steps, live });
 	};
 
@@ -582,7 +660,8 @@ function group(items: Item[], busy = false): Node[] {
 	}
 	// Only a run that reaches the end of the list can be the live one: anything
 	// else has already been followed by something the turn went on to produce.
-	emit(busy && !streamingAnswer);
+	const runningTool = run.some(item => item.kind === "tool" && item.state === "running");
+	emit(runningTool || (!streamingAnswer && (busy || run.some(item => item.kind === "assistant" && !item.done))));
 	return nodes;
 }
 
@@ -597,15 +676,17 @@ function* presentationItems(items: Item[]): Generator<Item> {
 			yield item;
 			continue;
 		}
+		const lastText = item.blocks.findLastIndex(block => block.type === "text" && block.text.trim());
 		for (let at = 0; at < item.blocks.length;) {
 			let end = at + 1;
 			while (item.blocks[end]?.type === item.blocks[at]?.type) end++;
-			const segment: AssistantItem & { narrating: boolean } = {
+			const segment: PresentedAssistant & { narrating: boolean } = {
 				...item,
 				id: at === 0 ? item.id : `${item.id}:part:${at}`,
 				blocks: item.blocks.slice(at, end),
 				done: item.done || end < item.blocks.length,
 				narrating: !item.done && end === item.blocks.length,
+				replySource: item.done && at <= lastText && lastText < end ? item : null,
 			};
 			yield segment;
 			at = end;
@@ -676,6 +757,7 @@ function countThoughts(items: Item[]): number {
 
 interface GroupInfo {
 	label: string;
+	command: boolean;
 	summary: string;
 	running: boolean;
 	errors: number;
@@ -692,16 +774,15 @@ interface GroupInfo {
 
 function describe(row: Row): GroupInfo {
 	const items = workItems(row.items);
-	const count = row.items.reduce((sum, item) => sum + (item.kind === "steps" ? item.count : item.kind === "tool" ? 1 : 0), 0);
 	let running = row.live === true;
 	let errors = 0;
 
 	for (const item of items) {
 		if (item.kind === "tool") {
-			if (item.state === "running") running = true;
+			if (row.live === undefined && item.state === "running") running = true;
 			if (item.isError) errors++;
 		} else if (item.kind === "assistant") {
-			if (!item.done) running = true;
+			if (row.live === undefined && !item.done) running = true;
 		}
 	}
 
@@ -724,8 +805,11 @@ function describe(row: Row): GroupInfo {
 		parts.push(failed || running ? count : `${count} (recovered)`);
 	}
 
+	const tool = running ? items.findLast((item): item is ToolItem => item.kind === "tool" && item.state === "running") : undefined;
+	const label = running ? (tool ? toolLabel(tool) : thinkingStep(items)) : activityLabel(row.items);
 	return {
-		label: running ? currentStep(row) : activityLabel(count),
+		label: label ?? "Thinking",
+		command: tool !== undefined && isCommand(tool),
 		summary: parts.filter(Boolean).join(" · "),
 		running,
 		errors,
@@ -744,29 +828,26 @@ function describe(row: Row): GroupInfo {
  * rather than the length of the work.
  *
  * Scanned from the newest end: the step in flight is the only one worth naming.
- * Falls back to the word when the turn has genuinely produced nothing yet.
+ * An absent headline leaves the live row showing its thinking indicator.
  */
-function currentStep(row: Row): string {
-	const items = workItems(row.items);
+function thinkingStep(items: Item[]): string | undefined {
 	for (let i = items.length - 1; i >= 0; i--) {
 		const item = items[i];
-		if (item?.kind === "tool") return toolLabel(item);
+		if (item?.kind === "tool") continue;
 		if (item?.kind !== "assistant") continue;
-		const thinking = item.blocks.findLast((block) => block.type === "thinking");
-		const headline = thinking ? thinkingHeadline(thinking.text, item.done) : "";
-		if (headline) return headline;
+		const thinking = item.blocks.findLast((block) => block.type === "thinking" && block.text.trim().length > 0);
+		if (thinking) return thinkingHeadline(thinking.text, item.done) || undefined;
 	}
-	return "Working…";
 }
 
 const HEAD_MAX = 72;
 
 /** Use a complete heading or short first line; never stream token fragments as status. */
 function thinkingHeadline(text: string, done: boolean): string {
-	if (!done && !text.includes("\n")) return "Reviewing…";
+	if (!done && !text.includes("\n")) return "";
 	const { head } = splitThought(text);
 	const first = text.trim().split("\n")[0] ?? "";
-	return truncate(head || (first.length <= 120 ? cleanHeading(first) : "Reviewing…"), HEAD_MAX);
+	return truncate(head || (first.length <= 120 ? cleanHeading(first) : ""), HEAD_MAX);
 }
 
 function cleanHeading(text: string): string {
@@ -870,7 +951,7 @@ function bodyOf(
 		case "assistant": {
 			const parts = item.blocks.map((block, index) => block.type === "thinking"
 				? thinkingNote(block, item.id, index, expanded)
-				: `<div class="prose">${formatText(block.text)}</div>`);
+				: `<div class="prose">${formatText(block.text, { copyCode: true })}</div>`);
 			// Three pulsing dots, not the character "…": this bubble exists for the
 			// gap between the turn starting and the first token, which is exactly
 			// when the user is deciding whether anything is happening at all.
@@ -895,7 +976,7 @@ function bodyOf(
 			const open = expanded.has(item.id);
 			const body = item.result ?? item.partial ?? "";
 			const running = item.state === "running";
-			const icon = running ? spinner(now) : item.isError ? "!" : toolGlyph(item);
+			const icon = item.isError ? "!" : toolGlyph(item);
 			// A tool call is where a turn spends its minutes — a slow grep, a build,
 			// a delegated session — so the card carries its own clock rather than
 			// making the user infer it from the group's.
@@ -908,13 +989,13 @@ function bodyOf(
 			return `
 				<button class="tool-head" type="button" data-disclosure-id="${escapeHtml(item.id)}" aria-expanded="${open}">
 					${icon ? `<span class="tool-icon" aria-hidden="true">${icon}</span>` : ""}
-					<span class="tool-copy"><span class="tool-name">${escapeHtml(toolLabel(item))}</span>
+					<span class="tool-copy"${running ? sweepAttributes(now) : ""}><span class="tool-name">${escapeHtml(toolLabel(item))}</span>
 					${summariseArgs(item) ? `<span class="tool-summary">${escapeHtml(summariseArgs(item))}</span>` : ""}</span>
 					${clock}
 					<span class="tool-chevron" aria-hidden="true">${open ? "⌄" : "›"}</span>
 				</button>
 				${showChild ? childLinks([item], getSession) : ""}
-				${open ? `<div class="tool-body">${toolInput(item)}<div class="tool-detail-label">Output</div><pre>${escapeHtml(truncate(body, 20000)) || '<span class="dim">no output</span>'}</pre></div>` : ""}
+				${open ? `<div class="tool-body">${toolInput(item)}<div class="tool-detail-label copy-heading">Output${body ? copyButton("output") : ""}</div><pre>${escapeHtml(truncate(body, 20000)) || '<span class="dim">no output</span>'}</pre></div>` : ""}
 			`;
 		}
 
@@ -925,11 +1006,14 @@ function bodyOf(
 			// Keep the cause of this turn visible, with its full payload behind
 			// the same disclosure used for command groups.
 			const open = expanded.has(item.id);
-			return `<button class="group-head wake-head" type="button" data-disclosure-id="${escapeHtml(item.id)}" aria-expanded="${open}"><span class="group-label">Resumed by watch</span>${GROUP_CHEVRON}</button>${open ? `<div class="wake-body prose">${formatText(item.text)}</div>` : ""}`;
+			const label = item.source === "recovery" ? "Automatic continuation" : "Resumed by watch";
+			return `<button class="group-head wake-head" type="button" data-disclosure-id="${escapeHtml(item.id)}" aria-expanded="${open}"><span class="group-label">${label}</span>${GROUP_CHEVRON}</button>${open ? `<div class="wake-body prose">${formatText(item.text)}</div>` : ""}`;
 		}
 
 		case "notice":
-			return escapeHtml(item.text);
+			// A rejected API key comes back masked to its full length: a prefix
+			// and some 200 asterisks. Four say the same thing.
+			return escapeHtml(item.text.replace(/\*{6,}/g, "****"));
 	}
 }
 
@@ -939,7 +1023,7 @@ export function toolInput(item: ToolItem): string {
 	const command = args.command ?? args.cmd;
 	if (isCommand(item) && typeof command === "string") {
 		const { command: _command, cmd: _cmd, ...options } = args;
-		return `<div class="tool-detail-label">${escapeHtml(item.name)} · Command</div><pre class="tool-command"><code>${escapeHtml(command)}</code></pre>${Object.keys(options).length ? `<div class="tool-detail-label">Options</div><pre>${escapeHtml(JSON.stringify(options, null, 2))}</pre>` : ""}`;
+		return `<div class="tool-detail-label copy-heading">${escapeHtml(item.name)} · Command${command ? copyButton("command") : ""}</div><pre class="tool-command"><code>${escapeHtml(command)}</code></pre>${Object.keys(options).length ? `<div class="tool-detail-label">Options</div><pre>${escapeHtml(JSON.stringify(options, null, 2))}</pre>` : ""}`;
 	}
 	if (typeof args.content === "string" && typeof (args.path ?? args.file_path) === "string") {
 		return `<div class="tool-detail-label">${escapeHtml(item.name)} · ${escapeHtml(String(args.path ?? args.file_path))}</div><pre class="tool-source"><code>${escapeHtml(args.content)}</code></pre>`;
@@ -947,21 +1031,34 @@ export function toolInput(item: ToolItem): string {
 	return `<div class="tool-detail-label">${escapeHtml(item.name)} · Input</div><pre>${escapeHtml(truncate(JSON.stringify(args, null, 2), 20000))}</pre>`;
 }
 
-function signatureOfItem(item: Item, expanded: boolean): string {
+// Transcript updates replace tool argument objects; text and result strings are
+// immutable. Compare those references/scalars once per item without serializing
+// all historical payloads on every animation frame. Capture block scalars too:
+// deferred thinking and streaming blocks can be updated in place.
+const itemSignatures = new WeakMap<Item | TextBlock, { fields: unknown[]; revision: number }>();
+let itemRevision = 0;
+function signatureOfItem(item: Exclude<Node, Row>, expanded: boolean): string {
+	let key: Item | TextBlock = item;
+	let fields: unknown[];
 	switch (item.kind) {
-		case "user":
-			return `u:${item.text.length}`;
 		case "assistant":
-			return `a:${item.done}:${item.blocks.map((b) => `${b.type}${b.text.length}:${b.open ?? false}:${b.deferred?.loading ?? false}:${b.deferred?.error ?? ""}`).join("|")}`;
-		case "tool":
-			return `t:${expanded}:${item.state}:${item.isError}:${item.name}:${item.childId ?? ""}:${JSON.stringify(item.args).length}:${(item.result ?? item.partial ?? "").length}`;
-		case "steps":
-			return stepsHead(item, expanded);
-		case "wake":
-			return `w:${expanded}:${item.text}`;
-		case "notice":
-			return `n:${item.text}`;
+			// A mixed message gets new segment wrappers on every render. Each
+			// segment's first source block survives paints of unrelated messages.
+			if (item.replySource !== undefined) key = item.blocks[0] ?? item;
+			fields = [item.done, item.replyAt, item.replySource !== null, ...item.blocks.flatMap(block =>
+				[block.type, block.text, block.open, block.deferred?.seq, block.deferred?.index, block.deferred?.loading, block.deferred?.error])];
+			break;
+		case "user": fields = [item.text]; break;
+		case "tool": fields = [expanded, item.state, item.isError, item.name, item.childId, item.childAgent, item.args, item.result ?? item.partial ?? ""]; break;
+		case "steps": return stepsHead(item, expanded);
+		case "wake": fields = [expanded, item.text]; break;
+		case "notice": fields = [item.text]; break;
 	}
+	const previous = itemSignatures.get(key);
+	if (previous && previous.fields.length === fields.length && fields.every((value, index) => value === previous.fields[index])) return String(previous.revision);
+	const revision = ++itemRevision;
+	itemSignatures.set(key, { fields, revision });
+	return String(revision);
 }
 
 function stepsHead(item: Extract<Item, { kind: "steps" }>, expanded: boolean): string {
@@ -984,7 +1081,7 @@ function stepsBody(item: Extract<Item, { kind: "steps" }>, expanded: Set<string>
 	const loaded = item.items !== undefined;
 	const row: Row = { kind: "row", id: item.id, items: item.items ?? [] };
 	const info = loaded ? describe(row) : undefined;
-	const label = activityLabel(item.count);
+	const label = activityLabel([item]);
 	const summary = item.loading ? "Loading…" : item.error ? "Retry" : loaded ? info?.summary ?? "" : "";
 	const icon = item.loading ? spinner(now) : item.error || info?.failed ? "!" : "";
 	// The hub keeps the newest steps of an over-long group. Say so, rather than

@@ -15,7 +15,7 @@ const probe = createServer(); await new Promise(r => probe.listen(0, '127.0.0.1'
 const stateDir = mkdtempSync(join(tmpdir(), 'workflow-test-')); const agent = join(stateDir, 'agent.mjs');
 writeFileSync(agent, `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
-let model={provider:'test',id:'wrong'}, streaming=false;
+let model={provider:'test',id:'wrong'}, streaming=false, retryWaiting=false;
 const emit=x=>process.stdout.write(JSON.stringify(x)+'\\n');
 const call=async x=>{const r=await fetch(process.env.AGENT_REMOTE_CONTROL_URL+'/control',{method:'POST',headers:{authorization:'Bearer '+process.env.AGENT_REMOTE_CONTROL_TOKEN,'content-type':'application/json'},body:JSON.stringify(x)});const d=await r.json();if(!r.ok)throw new Error(d.error);return d;};
 createInterface({input:process.stdin}).on('line',async line=>{const m=JSON.parse(line);
@@ -23,10 +23,36 @@ createInterface({input:process.stdin}).on('line',async line=>{const m=JSON.parse
  else if(m.type==='get_available_models')emit({type:'response',id:m.id,success:true,data:{models:[{provider:'test',id:'wanted'},{provider:'test',id:'wrong'}]}});
  else if(m.type==='set_model'){model={provider:m.provider,id:m.modelId};emit({type:'response',id:m.id,success:true});}
  else if(m.type==='get_commands')emit({type:'response',id:m.id,success:true,data:{commands:[]}});
+ else if(m.type==='abort' && retryWaiting){
+  retryWaiting=false;streaming=false;
+  emit({type:'auto_retry_end',success:false,attempt:1,finalError:'Retry cancelled'});
+  emit({type:'agent_settled'});
+ }
  else if(m.type==='prompt'){
   streaming=true;emit({type:'agent_start'});
   try {
    if(m.message==='external')await call({op:'watch_create',kind:'slurm_job',host:'remote',spec:{jobId:'42'}});
+   else if(m.message.includes('rewatch'))await call({op:'watch_create',kind:'slurm_job',host:'remote',spec:{jobId:'43'}});
+   else if(m.message.startsWith('clarify')||m.message.includes('quiet'))await new Promise(r=>setTimeout(r,30));
+   else if(m.message==='broken')throw new Error('terminated');
+   else if(m.message==='retry-cancel' || m.message==='retry-exhausted'){
+    emit({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'rate limited',content:[]}});emit({type:'agent_end'});
+    emit({type:'auto_retry_start',attempt:1,maxAttempts:1,delayMs:60000,errorMessage:'rate limited'});
+    if(m.message==='retry-cancel'){retryWaiting=true;return;}
+    await new Promise(r=>setTimeout(r,30));
+    // Exhaustion follows another failed attempt; no further agent_end follows retry_end.
+    emit({type:'agent_start'});
+    emit({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'rate limited',content:[]}});emit({type:'agent_end'});
+    streaming=false;emit({type:'auto_retry_end',success:false,attempt:1,finalError:'Retry limit reached'});
+    emit({type:'agent_settled'});return;
+   }
+   else if(m.message==='flaky'){
+    // Pi 0.85's order: the failed turn ends, THEN the retry starts and succeeds.
+    emit({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'terminated',content:[]}});emit({type:'agent_end'});
+    await new Promise(r=>setTimeout(r,50));
+    emit({type:'auto_retry_start',attempt:1,maxAttempts:3,delayMs:50,errorMessage:'terminated'});emit({type:'agent_start'});
+    await new Promise(r=>setTimeout(r,30));emit({type:'auto_retry_end',success:true,attempt:1});
+   }
    else {await new Promise(r=>setTimeout(r,m.message==='hold'?1200:30));await call({op:'session_result',status:'completed',summary:'Verified '+m.message,artifacts:['/work/report.md']});}
    emit({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Reported '+m.message}],model:model.id}});
   } catch(error){emit({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:error.message,content:[]}});}
@@ -43,7 +69,7 @@ let registry = new SessionRegistry(config, () => { });
 const testRegistries = [registry];
 let notifier = new Notifier({ config: config.notify, registry, presence: new Presence(), log: () => { }, stateDir });
 let jobDone = false;
-let watches = new WatchRegistry({ config, registry, notifier, log: () => { }, exec: async () => ({ code: 0, stdout: jobDone ? 'COMPLETED|1:00||node' : 'RUNNING|0:10||node', stderr: '' }) });
+let watches = new WatchRegistry({ config, registry, notifier, log: () => { }, exec: async (_alias, command) => ({ code: 0, stdout: command.includes('sacct') ? '42|COMPLETED|0:0' : jobDone ? '42|COMPLETED|1:00||node' : '42|RUNNING|0:10||node', stderr: '' }) });
 let control = createControlServer({ config, registry, watches, log: () => { } }); await control.start();
 const token = id => JSON.parse(readFileSync(join(stateDir, 'sessions', id + '.meta.json'))).controlToken;
 const call = async (id, body) => { const r = await fetch('http://127.0.0.1:' + port + '/control', { method: 'POST', headers: { authorization: 'Bearer ' + token(id), 'content-type': 'application/json' }, body: JSON.stringify(body) }); return { ...await r.json(), httpStatus: r.status }; };
@@ -71,10 +97,86 @@ try {
 	await until(() => registry.get(ext.sessionId)?.meta.task.status === 'waiting' && !registry.isBusy(ext.sessionId), 'external waiting');
 	await until(() => registry.get(ext.sessionId)?.state === 'archived', 'waiting process released');
 	for (const w of watches.list()) w.nextPollAt = 0; await watches.tick(); assert.equal(watches.get(ext.watchId).status, 'active');
+	// 2026-10-11: the parent relayed a clarification while the child's job ran, the
+	// child acknowledged it and ended its turn, and the parent was woken with
+	// "partial" — then told the user the work was done.
+	const extTask = registry.get(ext.sessionId).meta.task.id;
+	const clarify = await call(pid, { op: 'session_say', sessionId: ext.sessionId, message: 'clarify: 16 moving images' }); assert.equal(clarify.ok, true, clarify.error);
+	assert.equal(clarify.watchId, ext.watchId, 'a clarification keeps the parent watching the same task');
+	await until(() => { const t = registry.get(ext.sessionId)?.meta.task; return t?.turnEnded && !registry.get(ext.sessionId).meta.pendingPrompt && !registry.isBusy(ext.sessionId); }, 'clarification acknowledged');
+	assert.equal(registry.get(ext.sessionId).meta.task.status, 'waiting', 'an acknowledgement with its job still out is a wait, not a partial result');
+	assert.equal(registry.get(ext.sessionId).meta.task.id, extTask, 'and the same task');
+	for (const w of watches.list()) w.nextPollAt = 0; await watches.tick();
+	assert.equal(watches.get(ext.watchId).status, 'active', 'so the parent is not woken by it');
 	jobDone = true; for (const w of watches.list()) w.nextPollAt = 0; await watches.tick();
 	await sleep(550); await notifier.flushWakeups();
 	await until(() => registry.get(ext.sessionId)?.meta.task.status === 'completed', 'external resume');
+	// The parent hears once the child has reported the verified result and settled.
+	await until(async () => { for (const w of watches.list()) w.nextPollAt = 0; await watches.tick(); return watches.get(ext.watchId).status === 'fired'; }, 'parent woken by the verified result');
 	console.log('PASS external-job dependency survives releasing the child and resumes to a verified result');
+	console.log('PASS a clarification during a wait keeps the task and the parent\'s watch');
+	// With nothing outstanding, the same acknowledgement is still a partial result.
+	await until(() => registry.get(ext.sessionId)?.state === 'archived', 'completed child released');
+	const late = await call(pid, { op: 'session_say', sessionId: ext.sessionId, message: 'clarify: anything else?' }); assert.equal(late.ok, true, late.error);
+	assert.notEqual(late.watchId, ext.watchId, 'a message after an outcome is a new task');
+	await until(() => registry.get(ext.sessionId)?.meta.task.status === 'partial', 'acknowledgement without dependencies');
+	assert.notEqual(registry.get(ext.sessionId).meta.task.id, extTask);
+	console.log('PASS without dependencies, a turn that reports nothing is still partial');
+	// 2026-10-11: a stream broke with "terminated", Pi retried it successfully, and
+	// the task stayed failed with that summary through every later turn.
+	const flaky = await call(pid, { op: 'session_start', task: 'flaky' }); assert.equal(flaky.ok, true, flaky.error);
+	await until(async () => { for (const w of watches.list()) w.nextPollAt = 0; await watches.tick(); return watches.get(flaky.watchId)?.status === 'fired'; }, 'retried turn settles');
+	assert.equal(registry.get(flaky.sessionId).meta.task.status, 'partial', 'an error the agent retried successfully is not the outcome');
+	assert.equal(registry.get(flaky.sessionId).meta.task.summary, undefined, 'and leaves no "terminated" behind');
+	assert.equal(watches.get(flaky.watchId).lastState, 'partial', 'so the parent is not told it failed');
+	const broken = await call(pid, { op: 'session_start', task: 'broken' }); assert.equal(broken.ok, true, broken.error);
+	await until(() => registry.get(broken.sessionId)?.meta.task.turnEnded && !registry.isBusy(broken.sessionId), 'unretried failure');
+	assert.equal(registry.get(broken.sessionId).meta.task.status, 'failed', 'an error nobody retries still fails the task');
+	assert.equal(registry.get(broken.sessionId).meta.task.summary, 'terminated');
+	console.log('PASS a provider error fails the task only if the agent does not retry it');
+	for (const [task, status, summary] of [['retry-cancel', 'cancelled', 'Retry cancelled'], ['retry-exhausted', 'failed', 'Retry limit reached']]) {
+		const child = await call(pid, { op: 'session_start', task }); assert.equal(child.ok, true, child.error);
+		if (task === 'retry-cancel') {
+			await until(async () => {
+				const session = registry.get(child.sessionId);
+				return session?.meta.task.status === 'running' && (await session.replay(0)).some(e => e.event?.type === 'auto_retry_start');
+			}, 'retry backoff started');
+			await registry.abort(child.sessionId);
+		}
+		await until(async () => { for (const w of watches.list()) w.nextPollAt = 0; await watches.tick(); return watches.get(child.watchId)?.status === 'fired'; }, task + ' parent notified');
+		const current = registry.get(child.sessionId);
+		assert.equal(current.meta.task.status, status);
+		assert.equal(current.meta.task.summary, summary);
+		assert.equal(current.meta.task.turnEnded, true);
+		assert.equal(registry.isBusy(child.sessionId), false);
+		assert.equal(watches.get(child.watchId).lastState, status);
+		const persisted = JSON.parse(readFileSync(join(stateDir, 'sessions', child.sessionId + '.meta.json'), 'utf8'));
+		assert.equal(persisted.task.status, status);
+		assert.equal(persisted.task.turnEnded, true);
+		await until(() => registry.get(child.sessionId)?.state === 'archived', task + ' child released');
+	}
+	console.log('PASS cancelled and exhausted retries settle, notify the parent, persist their outcome and release the child');
+	// A genuine failure, then a wake-up: the new attempt must not wear the old failure.
+	const own = await registry.create({ host: 'localdev', task: { id: 'own', status: 'running', updatedAt: Date.now() } }); const oid = own.meta.sessionId;
+	await registry.prompt(oid, 'broken');
+	await until(() => registry.get(oid)?.meta.task.status === 'failed' && registry.get(oid).meta.task.turnEnded && !registry.isBusy(oid), 'own session failed');
+	await notifier.deliver({ event: 'watch_fired', title: 'rewatch check', body: 'Finished as COMPLETED.', watchId: 'w_rewatch' }, { kind: 'session', sessionId: oid });
+	await sleep(550); await notifier.flushWakeups();
+	await until(() => { const t = registry.get(oid)?.meta.task; return t?.status === 'waiting' && t?.turnEnded && !registry.isBusy(oid); }, 'woken attempt waiting on its new job');
+	assert.equal(registry.get(oid).meta.task.summary, undefined, 'the woken attempt does not carry the earlier failure as its summary');
+	for (const w of watches.list({ sessionId: oid })) watches.cancel(w.id);
+	console.log('PASS a wake-up starts a clean attempt; the earlier failure stays in the transcript only');
+	// A chat the user started, whose agent once reported an outcome. A quick
+	// question afterwards is answered in the transcript; it is not a partial task.
+	const chat = await registry.create({ host: 'localdev', task: { id: 'chat', status: 'completed', summary: 'Wrote HANDOFF.md', updatedAt: Date.now() } }); const cid = chat.meta.sessionId;
+	const asked = chat.seq;
+	await registry.prompt(cid, 'clarify: path for the handoff');
+	await until(() => !registry.get(cid).meta.task && registry.list().find(x => x.sessionId === cid)?.completedSeq > asked && !registry.isBusy(cid), 'chat answered');
+	const seen = await watches.observeSession({ spec: { sessionId: cid }, sinceSeq: asked, oneShot: true });
+	assert.equal(seen.done, true);
+	assert.match(seen.summary, /Reported clarify: path for the handoff/, 'a watch on the chat quotes its answer, not "ended its turn without recording a task outcome"');
+	assert.equal(registry.list().find(x => x.sessionId === cid).task, undefined, 'and nobody is shown a partial result');
+	console.log('PASS a reply in a chat the user started is a reply, not a partial task');
 	// Keep a queued task durable across a hub restart, without starting an agent yet.
 	const durable = await registry.create({ host: 'localdev', parentId: pid, createdBy: 'agent', deferStart: true, pendingPrompt: 'after restart', task: { id: 'durable', status: 'queued', updatedAt: Date.now() } });
 	// Simulate a queued continuation with context saved by an older extension.
@@ -85,6 +187,8 @@ try {
 	const cold = await registry.create({ host: 'localdev', parentId: pid, createdBy: 'agent', model: 'test/wanted', deferStart: true, pendingPrompt: 'cold catalog', task: { id: 'cold', status: 'queued', updatedAt: Date.now() } }); notifier = new Notifier({ config: config.notify, registry, presence: new Presence(), log: () => { }, stateDir }); watches = new WatchRegistry({ config, registry, notifier, log: () => { } }); control = createControlServer({ config, registry, watches, log: () => { } }); await control.start();
 	await until(() => registry.get(durable.meta.sessionId)?.meta.task.status === 'completed', 'restart queue');
 	assert.equal(registry.get(durable.meta.sessionId).meta.task.summary, 'Verified after restart');
+	await until(() => registry.timings.recent().some(turn => turn.sessionId === durable.meta.sessionId &&
+		turn.outcome === 'done' && turn.stages.workflow !== undefined), 'completed turn timing across the workflow reload');
 	await until(() => registry.get(cold.meta.sessionId)?.meta.task.status === 'completed', 'cold catalog model');
 	assert.equal(registry.list().find(s => s.sessionId === cold.meta.sessionId).observedModel, 'test/wanted');
 	console.log('PASS queued task and outcome survive hub restart, including a cold model catalog');

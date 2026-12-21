@@ -7,8 +7,13 @@
  * both sides resume by sequence number. Clients come and go.
  */
 
+import { McodexHandoff } from "./mcodex-handoff.js";
+import type { CodexOwnership } from "./codex-ownership.js";
+import { McodexHistory } from "./mcodex-history.js";
+import { ContextUsageTracker } from "./context-usage.js";
+import type { PiAccounts } from "./pi-accounts.js";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, statSync, mkdirSync, readFileSync, readdirSync, rmSync, renameSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, fsyncSync, openSync, constants, existsSync, statSync, mkdirSync, readFileSync, readdirSync, rmSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, isAbsolute, join } from "node:path";
 import { type AgentDefinition, buildArgv } from "./agents.js";
@@ -20,6 +25,7 @@ import type { ChildSession, HostRunner, StatusReporter } from "./hosts/host.js";
 import { LocalRunner } from "./hosts/local-runner.js";
 import type { SshHosts } from "./ssh-hosts.js";
 import { LoginRunner } from "./hosts/login-runner.js";
+import { McodexRunner, chooseMcodexNode } from "./hosts/mcodex-runner.js";
 import { SlurmRunner } from "./hosts/slurm-runner.js";
 import { ModelPrefs, friendlyModelName, isReasoningLevel, isUnsupportedChatGptCodexModel, joinModel, levelRank, matchModel, nearestLevel, splitModel, toModelOption, withLevel } from "./model-prefs.js";
 import type { AgentName, CodexHistoryBinding, CodexThread, DelegationModel, HostStatus, LoggedMessage, ModelInfo, ModelOption, ProjectedEntry, ReasoningLevel, RunnerMessage, SessionState, SessionSummary } from "./protocol.js";
@@ -101,7 +107,8 @@ const TITLE_MAX = 60;
  */
 export function titleFromPrompt(text: string, max: number = TITLE_MAX): string {
 	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+	const characters = Array.from(flat);
+	return characters.length > max ? `${characters.slice(0, max - 1).join("")}…` : flat;
 }
 
 /**
@@ -117,6 +124,15 @@ const HUB_RPC_PREFIX = "agent-remote:";
 
 /** Correlation id for the hub's own `get_state` probe. Never shown to the user. */
 const STATE_PROBE_ID = `${HUB_RPC_PREFIX}get_state`;
+const NATIVE_REATTACH_ID = `${HUB_RPC_PREFIX}reattach`;
+/**
+ * Delays before reopening a native adapter that exited on its own. A crash
+ * mid-turn rejoins the still-running daemon turn; a refusal that repeats
+ * (version mismatch, journal lock held) becomes history with its reason.
+ */
+const NATIVE_REOPEN_DELAYS_MS = [1000, 5000, 30_000];
+/** An adapter that stayed up this long has earned a fresh set of attempts. */
+const NATIVE_REOPEN_STABLE_MS = 60_000;
 
 /**
  * How long the hub waits for an answer to one of its own commands.
@@ -249,6 +265,11 @@ const DELEGATION_PROMPT = [
 	"That transcript is read on a phone, which has no filesystem and no terminal: a path is not a deliverable.",
 	"Put the numbers, the table and the conclusion in the message itself, and name paths only as a courtesy",
 	"on top of an answer that is already complete without them.",
+	"Anything the user has to look at goes in the message as a markdown link with an absolute path, which the app",
+	"opens in place: ![label](/abs/path.png) shows a plot inline, [label](/abs/path.md) opens a report or a table,",
+	"and the same works for .txt, .log and .csv. So write the figure to a file and link it — a plot drawn in the",
+	"terminal, an SVG, or a LaTeX formula reaches the user as unreadable text. Images must be under 8 MB and live",
+	"on this session's host, not on a compute node's local disk.",
 	"Report delegated task outcomes with session_result before ending: completed requires a verified deliverable,",
 	"partial or failed must explain remaining work. Submitting a job alone does not complete an evaluation.",
 	"If session_result is not registered by your agent, POST a JSON body with op=session_result, status, summary,",
@@ -259,6 +280,10 @@ const DELEGATION_PROMPT = [
 	"run an agent inside it: the hub does not know about such a job, so it is never renewed or",
 	"released and produces no transcript the user can open. Plain srun/sbatch for ordinary",
 	"compute inside your own allocation is fine; it is spawning agents that must go through the tools.",
+	"Before starting a child, name what it does that this session cannot: reach a host you cannot reach, or",
+	"run while you carry on with something else. Splitting off reading, searching or working out what to use",
+	"is neither — it spends a whole session, and its whole context, to save a few tool calls. Never start one",
+	"to wait on a job or another session either: that is what a watch is for.",
 	"Delegate at the host default model and effort unless something specific argues otherwise: preparation,",
 	"execution and reporting are routine work, and most of a long task is routine. Reserve a stronger model or",
 	"a higher effort for the step where a silent mistake would invalidate everything after it, give that step",
@@ -282,8 +307,32 @@ const WATCH_PROMPT = [
 	"rather than greeting them.",
 ].join(" ");
 
+/**
+ * Appended for a session another agent started.
+ *
+ * Everything above is identical for every session, and a brief arrives as an
+ * ordinary user message — so a delegate had no way to tell it was one, and read
+ * "delegate only when a child does something you cannot" as advice for a lead.
+ * Nine of eleven depth-2 sessions were started within two minutes of their
+ * parent receiving its own brief, before it had read anything. Depth is the one
+ * fact that settles it, and the hub is the only one who knows it.
+ */
+function delegatePrompt(depth: number, maxDepth: number): string {
+	return [
+		`This session was started by another agent, not by the user: its first message is a brief from that`,
+		`agent, and what you report goes back to it. You are at delegation depth ${depth} of ${maxDepth},`,
+		depth >= maxDepth
+			? "so you cannot start further sessions at all — carry out the brief here."
+			: "so carry out the brief here: it was written for one session to do, investigation included.",
+	].join(" ");
+}
+
 export interface AgentArgvOptions {
 	targetCluster?: string;
+	/** Delegation depth of this session: 0 for one the user started. */
+	depth?: number;
+	/** `[agent_control] max_depth`, so a delegate knows whether it has any left. */
+	maxDepth?: number;
 	/** Which agent to spawn. Defaults to the host's configured default. */
 	agent?: AgentName;
 	model?: string;
@@ -323,6 +372,7 @@ export function buildAgentArgv(config: HostConfig, opts: AgentArgvOptions): stri
 		resume: opts.resume,
 		systemPrompt: [
 			opts.delegation ? (opts.watches ? `${DELEGATION_PROMPT} ${WATCH_PROMPT}` : DELEGATION_PROMPT) : "",
+			opts.delegation && (opts.depth ?? 0) > 0 ? delegatePrompt(opts.depth ?? 0, opts.maxDepth ?? 0) : "",
 			usesClusterGuide(config, name) ? CLUSTER_GUIDE_PROMPT : "",
 			hostResourcesPrompt(config, opts.totalMemBytes),
 			opts.targetCluster ? `This session runs on the hub and works with SSH cluster ${opts.targetCluster}. The selected cluster is fixed for this conversation. Use ssh ${opts.targetCluster} to run commands and read or edit files on that cluster; explicitly set the remote working directory for each command. Your local cwd is a workspace on the hub, not the cluster filesystem. Local ~, Python, modules and paths belong to the hub. Do not install agents unless the user asks. Never interpret local files or local command output as cluster data.` : "",
@@ -377,6 +427,13 @@ interface PendingRpc {
 }
 
 interface PersistedMeta extends SessionLogMeta {
+ nativeDetachPending?:boolean;
+ nativeCreatedThreadId?:string;
+ nativeInterrupted?:{threadId:string;turnId:string;generation:string;at:number};
+	/** Outstanding work survives replacement of the process that was doing it. */
+	recovery?: TurnRecovery;
+	/** Stop remains authoritative even if its RPC is lost with the connection. */
+	recoverySuppressed?: boolean;
 	closed?: boolean;
 	/** History-only sessions stay in the roster but never reconnect implicitly. */
 	archived?: boolean;
@@ -412,6 +469,10 @@ interface PersistedMeta extends SessionLogMeta {
 
 /** Everything `prompt()` needs beyond the text itself. */
 export interface PromptOptions {
+	/** Internal continuation, cancelled if a newer user instruction takes over. */
+	recoveryId?: string;
+	/** Correlates the persisted user echo with its optimistic browser bubble. */
+	requestId?: string;
 	/**
 	 * Who is talking.
 	 *
@@ -425,8 +486,22 @@ export interface PromptOptions {
 	origin?: "user" | "wake";
 }
 
+interface TurnRecovery {
+	id: string;
+	interruptedAt: number;
+	turnSeq: number;
+	previousJobId?: string;
+	sessionFile?: string;
+	announced?: boolean;
+	status: "pending" | "sending" | "failed";
+	replacement?: boolean;
+}
+
 /** Everything `create()` needs. An options object because it keeps growing. */
 export interface CreateOptions {
+ /** Internal discovery only: a view of a parent-managed native child. */
+ nativeSubagent?: import("./protocol.js").NativeCodexState["subagent"];
+ piAccountId?: string;
 	deferStart?: boolean;
 	task?: import("./protocol.js").TaskInfo;
 	pendingPrompt?: string;
@@ -434,6 +509,8 @@ export interface CreateOptions {
 	targetCluster?: string;
 	cwd?: string;
 	title?: string;
+	/** Internal provenance; API callers cannot choose this. */
+	titleSource?: SessionLogMeta["titleSource"];
 	/** Set when one session starts another through the control plane. */
 	parentId?: string;
 	createdBy?: "phone" | "agent";
@@ -519,6 +596,9 @@ export class SessionRegistry {
 	private sessionDir: string;
 	/** Sessions whose child we believe exists on the runner. */
 	private opened = new Set<string>();
+	private openWaiters = new Map<string, Set<(reason?: string) => void>>();
+	/** The runner may refuse the open before its caller registers a waiter. */
+	private openRefusals = new WeakMap<SessionLog, string>();
 	private workflowReload = new Set<string>();
 	// A runner emits both closed and exited, from different threads. Drain both
 	// before minting credentials or accepting output from a replacement process.
@@ -544,10 +624,15 @@ export class SessionRegistry {
 	private agentSessionFiles = new Map<string, string>();
 	/** sessionId → the model its child last reported. See `observedModel`. */
 	private observedModels = new Map<string, string>();
+	private contextUsage = new ContextUsageTracker(
+		(id) => this.rpc(id, { type: "get_session_stats" }, 5000),
+		() => this.emitRoster(),
+	);
 	/** Host defaults for new sessions, chosen from the phone. See model-prefs.ts. */
 	private modelPrefs: ModelPrefs;
 	/** Commands the hub is waiting on an answer to, keyed by correlation id. */
 	private pendingRpc = new Map<string, PendingRpc>();
+	private modelSnapshots = new Map<string, ModelInfo>();
 	private modelCatalogs = new Map<string, Pick<ModelInfo, "models" | "catalog">>();
 	private modelExtensions = new Map<string, string>();
 	private atomicModelSelection = new Set<string>();
@@ -558,6 +643,120 @@ export class SessionRegistry {
 	 * The hub sets it to Pi's sign-in check, so a chat that could never answer
 	 * is refused up front rather than failing on its first prompt.
 	 */
+ piAccounts?: PiAccounts;
+ private accountChanges = new Map<string, Promise<void>>();
+ private accountTimer?: NodeJS.Timeout;
+ setPiAccounts(accounts: PiAccounts): void {
+  this.piAccounts = accounts;
+  accounts.modelForHost = (host, agent) => this.hostModel(host, agent);
+  accounts.subscribe(() => { this.modelCatalogs.clear(); this.modelSnapshots.clear(); this.emitRoster(); });
+  accounts.inUse = id => [...this.sessions.values()].filter(s => s.state !== "archived" && s.state !== "dead" && (Object.values(s.meta.piAccounts ?? {}).includes(id) || s.meta.piAccountSwitch?.accountId === id))
+   .map(s => ({ sessionId: s.meta.sessionId, title: s.meta.title || s.meta.sessionId.slice(0, 8) }));
+  this.accountTimer = setInterval(() => {
+   for (const session of this.sessions.values()) {
+    if (!accounts.manages(session.meta.host, session.meta.agent ?? "pi")) continue;
+    if (!session.meta.piAccounts && accounts.snapshot().legacy) this.updatePiMeta(session.meta.sessionId, { piAccounts: { ...accounts.snapshot().legacy } });
+    if (session.meta.piAccountSwitch && !this.isBusy(session.meta.sessionId) && !this.accountChanges.has(session.meta.sessionId)) void this.applyAccountSwitch(session.meta.sessionId).catch(() => {});
+   }
+  }, 500);
+  this.accountTimer.unref();
+ }
+ async selectPiAccount(sessionId: string, accountId: string, model?: string, defaultModel = false): Promise<void> {
+  const session = this.mustGet(sessionId), accounts = this.piAccounts;
+  if (!accounts?.manages(session.meta.host, session.meta.agent ?? "pi")) throw new Error("Saved accounts are available for hub-managed Pi chats.");
+  if (session.meta.piAccountSwitch || this.accountChanges.has(sessionId)) throw new Error("Finish or cancel the pending account switch first.");
+  const account = accounts.account(accountId);
+  const current = await this.models(sessionId);
+  const previousModel = current.current ?? this.resolveModel(session);
+  const selected = model ?? previousModel;
+  const ref = splitModel(selected ?? "");
+  if (!ref || ref.provider !== account.provider) throw new Error("Select a model from this account's provider first.");
+  const pin = joinModel(ref) + (ref.thinking || current.reasoning ? `:${ref.thinking ?? current.reasoning}` : "");
+  const previous = session.meta.piAccounts ?? await accounts.bindings(session.meta.host, session.meta.agent ?? "pi");
+  const next = { ...previous, [account.provider]: accountId };
+  await accounts.check(next, pin, session.meta.cwd.replace(/^~(?=\/|$)/, homedir()));
+  if (this.sessions.get(sessionId) !== session || session.meta.piAccountSwitch) throw new Error("This chat changed. Try again.");
+  this.updatePiMeta(sessionId, { piAccountError: undefined, piAccountSwitch: { accountId, provider: account.provider, previous: previous ?? {}, previousModel: previousModel ? `${previousModel.replace(/:(off|minimal|low|medium|high|xhigh|max|ultra)$/, "")}${current.reasoning ? `:${current.reasoning}` : ""}` : undefined, model: pin, defaultModel, phase: "pending" } });
+  this.emitRoster();
+  if (!this.isBusy(sessionId)) await this.applyAccountSwitch(sessionId);
+ }
+ cancelPiAccountSwitch(sessionId: string): void {
+  const session = this.mustGet(sessionId);
+  if (session.meta.piAccountSwitch?.phase === "switching") throw new Error("The account switch is already applying.");
+  this.updatePiMeta(sessionId, { piAccountSwitch: undefined, piAccountError: undefined }); this.emitRoster();
+ }
+ private async restartPiProcess(session: SessionLog): Promise<void> {
+  const id = session.meta.sessionId, entry = this.hosts.get(session.meta.host)!;
+  await entry.link.ensure(this.reporterFor(session));
+  {
+   let finish!: () => void;
+   const promise = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("The previous Pi process did not close.")), 15_000);
+    finish = () => { clearTimeout(timer); resolve(); };
+   });
+   void promise.catch(() => {});
+   this.closing.set(id, { promise, finish, closed: false, exited: false });
+   entry.link.send({ type: "close", sessionId: id });
+   await promise;
+  }
+  this.opened.delete(id); this.contextUsage.disconnect(id); this.modelSnapshots.delete(id); this.observedModels.delete(id);
+  this.status(session, "starting", "Switching account…");
+  await this.openSession(session); await this.waitUntilOpened(id, 30_000);
+ }
+ private applyAccountSwitch(sessionId: string): Promise<void> {
+  const active = this.accountChanges.get(sessionId); if (active) return active;
+  const run = (async () => {
+   await this.modelChanges.get(sessionId)?.catch(() => {});
+   const session = this.mustGet(sessionId), change = session.meta.piAccountSwitch;
+   if (!change || this.isBusy(sessionId)) return;
+   const oldModel = change.previousModel;
+   if (session.state === "archived") {
+    if (change.defaultModel && change.model) this.modelPrefs.setHost(session.meta.host, change.model, session.meta.agent);
+    this.updatePiMeta(sessionId, { piAccounts: { ...change.previous, [change.provider]: change.accountId }, model: change.model, piAccountSwitch: undefined }); this.emitRoster(); return;
+   }
+   let savedFile = this.agentSessionFiles.get(sessionId);
+   try {
+    if (!this.opened.has(sessionId)) { await this.openSession(session); await this.waitUntilOpened(sessionId, 30_000); }
+    if (this.opened.has(sessionId)) {
+     const state = await this.rpc(sessionId, { type: "get_state" });
+     const data = state.data as {sessionFile?: string; isStreaming?: boolean; isCompacting?: boolean; messageCount?: number};
+     if (data?.isStreaming || data?.isCompacting) return;
+     if (session.meta.piAccountSwitch !== change) return;
+     if (data?.sessionFile && existsSync(data.sessionFile)) { savedFile = data.sessionFile; this.agentSessionFiles.set(sessionId, data.sessionFile); this.updatePiMeta(sessionId, { agentSessionFile: data.sessionFile }); }
+     else if (!data.messageCount) { savedFile = undefined; this.agentSessionFiles.delete(sessionId); this.updatePiMeta(sessionId, { agentSessionFile: undefined }); }
+     else throw new Error("The saved conversation file is unavailable.");
+    }
+    if (!this.opened.has(sessionId) && savedFile && !existsSync(savedFile)) throw new Error("The saved Pi conversation is unavailable; the account was not changed.");
+    this.updatePiMeta(sessionId, { piAccountSwitch: { ...change, phase: "switching" }, piAccounts: { ...change.previous, [change.provider]: change.accountId }, model: change.model });
+    this.emitRoster();
+    await this.restartPiProcess(session);
+    const state = await this.rpc(sessionId, { type: "get_state" });
+    const data = state.data as { model?: unknown; thinkingLevel?: string; sessionFile?: string };
+    const wanted = splitModel(change.model!);
+    const actual = toModelOption(data?.model);
+    if (actual?.id !== (wanted && joinModel(wanted)) || (wanted?.thinking && wanted.thinking !== data?.thinkingLevel) || (savedFile && data?.sessionFile !== savedFile)) throw new Error("Pi could not confirm the saved conversation and model.");
+    if (change.defaultModel && change.model) this.modelPrefs.setHost(session.meta.host, change.model, session.meta.agent);
+    this.updatePiMeta(sessionId, { piAccountSwitch: undefined, piAccountError: undefined });
+    this.noticeEvent(sessionId, `Account changed to ${this.piAccounts!.account(change.accountId).label}.`, "info", true);
+   } catch (error) {
+    if (savedFile) this.agentSessionFiles.set(sessionId, savedFile);
+    this.updatePiMeta(sessionId, { agentSessionFile: savedFile, piAccounts: change.previous, model: oldModel, piAccountSwitch: undefined, piAccountError: (error as Error).message });
+    try { await this.restartPiProcess(session); }
+    catch { this.dead(session, "Account switch failed. Your conversation is saved; reconnect or select another account."); }
+   }
+   this.modelCatalogs.clear(); this.emitRoster();
+  })();
+  this.accountChanges.set(sessionId, run);
+  void run.finally(() => { this.accountChanges.delete(sessionId); }).catch(() => {});
+  return run;
+ }
+
+ private updatePiMeta(sessionId: string, patch: Partial<PersistedMeta>): void {
+  const session = this.sessions.get(sessionId);
+  if (session) Object.assign(session.meta, patch);
+  this.updateMeta(sessionId, patch);
+ }
+
 	startCheck?: (host: string, agent: string) => Promise<string | undefined>;
 	/** Control-plane credentials. Empty unless `agent_control.enabled`. */
 	readonly controlTokens = new ControlTokens();
@@ -596,7 +795,7 @@ export class SessionRegistry {
 					? new LocalRunner(hostConfig, deps, config.stateDir)
 					: hostConfig.runner === "login"
 						? new LoginRunner(hostConfig, deps)
-						: new SlurmRunner(hostConfig, deps);
+						: hostConfig.runner === "mcodex" ? new McodexRunner(hostConfig, deps, () => this.liveNativeSessions(name).length > 0) : new SlurmRunner(hostConfig, deps);
 
 			const link = new RunnerLink(runner, {
 				heartbeatSeconds: config.supervision.heartbeatSeconds,
@@ -610,8 +809,24 @@ export class SessionRegistry {
 			this.hosts.set(name, { config: hostConfig, runner, link });
 		}
 
+        this.restoreNativeDetaches();
 		this.restore();
 		this.startSupervisor();
+		// Recovery cannot depend on the phone reconnecting or sending a nudge.
+		const recoveries = [...this.metas].filter(([, meta]) => meta.recovery && meta.recovery.status !== "failed" && !meta.archived);
+		queueMicrotask(() => {
+			if (this.stopping) return;
+            this.retryNativeDetaches();
+            for(const session of this.sessions.values()) {
+                if(this.isNative(session.meta.sessionId) && this.metas.get(session.meta.sessionId)?.nativeInterrupted && session.state!=="archived") {
+                    void this.ensureAttached(session.meta.sessionId,{probeOnly:true}).catch(error=>this.log(`[native] active thread reattach: ${(error as Error).message}`));
+                }
+            }
+			for (const [id, meta] of recoveries) {
+				if (this.metas.get(id)?.recovery?.id !== meta.recovery!.id) continue;
+				void this.ensureAttached(id).catch((err) => this.failRecovery(id, meta.recovery!.id, (err as Error).message));
+			}
+		});
 	}
 
 	// ── persistence ───────────────────────────────────────────────────────────
@@ -653,13 +868,16 @@ export class SessionRegistry {
 			try {
 				const meta = JSON.parse(readFileSync(join(this.sessionDir, file), "utf8")) as PersistedMeta;
 				const hostConfig = this.config.hosts[meta.host];
+				if (this.nativeDetaches.has(meta.sessionId)) { this.discard(meta.sessionId); continue; }
 				if (meta.closed || !hostConfig) continue;
 				const log = new SessionLog(this.sessionDir, {
 					sessionId: meta.sessionId,
 					host: meta.host,
+                    publicHost: meta.publicHost ?? hostConfig.publicHost, native:meta.native,
 					targetCluster: meta.targetCluster,
 					cwd: meta.cwd,
 					title: meta.title,
+					titleSource: meta.titleSource,
 					createdAt: meta.createdAt,
 					parentId: meta.parentId,
 					rootId: meta.rootId,
@@ -669,10 +887,12 @@ export class SessionRegistry {
 					// Bindings adopted before the rename recorded the pi format as "atom".
 					history: meta.history && (meta.history.kind as string) === "atom" ? { ...meta.history, kind: "pi" } : meta.history,
 					model: meta.model,
+                    piAccounts: meta.piAccounts, piAccountSwitch: meta.piAccountSwitch, piAccountError: meta.piAccountError,
 					workflowVersion: meta.workflowVersion,
 					task: meta.task,
 					pendingPrompt: meta.pendingPrompt,
 					pendingOrigin: meta.pendingOrigin,
+					wakeRetry: meta.wakeRetry,
 				});
 				log.state = meta.pendingPrompt ? "queued" : meta.archived ? "archived" : "reconnecting";
 				log.detail = meta.archived ? "history only" : "hub restarted";
@@ -685,11 +905,17 @@ export class SessionRegistry {
 					if (first) {
 						log.meta.title = titleFromPrompt(first);
 						meta.title = log.meta.title;
+						log.meta.titleSource = meta.titleSource = "fallback";
 						this.persistMeta(meta);
 					}
 				}
 				this.sessions.set(meta.sessionId, log);
 				this.metas.set(meta.sessionId, meta);
+                if(hostConfig.runner==="mcodex" && !meta.archived) {
+                    if(meta.nativeInterrupted) this.interruptedTurns.add(meta.sessionId);
+                    else this.rememberNativeInterruption(log);
+                }
+				if (meta.recovery && meta.recovery.status !== "failed" && !meta.archived) this.interruptedTurns.add(meta.sessionId);
 				// Which agents carry the workflow extension is a capability, not a
 				// name: `pi`, and every Pi-family build declared under its own name,
 				// take the delegation prompt, and codex takes none. Keyed on the
@@ -758,9 +984,10 @@ export class SessionRegistry {
 		}
 	}
 
-	private status(session: SessionLog, state: SessionState, detail?: string): void {
-		if (session.state === state && session.detail === detail) return;
-		const entry = session.append({ type: "status", sessionId: session.meta.sessionId, state, detail });
+	private status(session: SessionLog, state: SessionState, detail?: string, rseq?: number): void {
+		if (state === "dead" || state === "archived") this.finishOpenWaiters(session.meta.sessionId, detail || `the session is ${state}`);
+		if (session.state === state && session.detail === detail && rseq === undefined) return;
+		const entry = session.append({ type: "status", sessionId: session.meta.sessionId, state, detail, rseq });
 		this.emit(session.meta.sessionId, entry);
 		// The list shows state, and this is guarded on an actual change, so the
 		// roster push here is bounded by real transitions rather than by traffic.
@@ -769,6 +996,9 @@ export class SessionRegistry {
 
 	/** A child that cannot run becomes durable History, never restart churn. */
 	private dead(session: SessionLog, detail: string): void {
+		const recovery = this.metas.get(session.meta.sessionId)?.recovery;
+		if (recovery) this.failRecovery(session.meta.sessionId, recovery.id, detail);
+		this.cancelNativeReopen(session.meta.sessionId);
 		this.interruptedTurns.delete(session.meta.sessionId);
 		this.streaming.delete(session.meta.sessionId);
 		this.awaitingTurn.delete(session.meta.sessionId);
@@ -791,17 +1021,22 @@ export class SessionRegistry {
 		const title = titleFromPrompt(prompt);
 		if (!title) return;
 		session.meta.title = title;
-		this.updateMeta(session.meta.sessionId, { title });
+		session.meta.titleSource = "fallback";
+		this.updateMeta(session.meta.sessionId, { title, titleSource: "fallback" });
 	}
 
 	private reporterFor(session: SessionLog): StatusReporter {
-		return (state, detail) => this.status(session, state, detail);
+		return (state, detail) => {
+			if (!this.stopping && this.sessions.get(session.meta.sessionId) === session && session.state !== "archived" && session.state !== "dead") {
+				this.status(session, state, detail);
+			}
+		};
 	}
 
 	// ── public API ────────────────────────────────────────────────────────────
 
 	hostNames(): string[] {
-		return [...this.hosts.keys()];
+		return [...this.hosts.entries()].filter(([,entry]) => !entry.config.publicHost).map(([name])=>name);
 	}
 
 	/**
@@ -833,13 +1068,14 @@ export class SessionRegistry {
 			return {
 				name,
 				runner: entry.config.runner,
+                publicHost: entry.config.publicHost, native: entry.config.runner === "mcodex",
 				connected,
 				sessions: activity.liveSessions,
 				busy: activity.busySessions,
 				lastActivity: activity.lastActivity,
 				allocationState: entry.config.runner === "slurm" ? entry.link.allocationState : undefined,
 				lastSeenAt: entry.link.lastSeenAt || undefined,
-				...(entry.link.node ? { node: entry.link.node } : {}),
+				...((entry.link.node || entry.config.mcodexNode) ? {node:entry.link.node || entry.config.mcodexNode}: {}),
 				...(entry.link.jobId ? { jobId: entry.link.jobId } : {}),
 				...(entry.link.expiresAt ? { expiresAt: entry.link.expiresAt } : {}),
 			};
@@ -859,6 +1095,7 @@ export class SessionRegistry {
 		const hostAgents: Record<string, string[]> = {};
 		const defaultAgents: Record<string, string> = {};
 		for (const [host, entry] of this.hosts) {
+            if(entry.config.publicHost) continue;
 			const startable = startableAgents(entry.config);
 			// An agent that can drive SSH targets is normally the hub's own Pi, and a
 			// global declaration of it is inherited by every host, where nothing is
@@ -889,7 +1126,7 @@ export class SessionRegistry {
 
 	historyHostNames(): string[] {
 		return [...this.hosts.entries()]
-			.filter(([, entry]) => entry.config.runner !== "local" && historyAgent(entry) !== undefined)
+			.filter(([, entry]) => !entry.config.publicHost && entry.config.runner !== "local" && historyAgent(entry) !== undefined)
 			.map(([name]) => name);
 	}
 
@@ -905,6 +1142,7 @@ export class SessionRegistry {
 				const sessionId = session.meta.sessionId;
 				const runtimeSummary = {
 					...summary,
+					contextUsage: this.contextUsage.get(sessionId),
 					busy: this.isBusy(sessionId),
 					completedSeq: this.metas.get(sessionId)?.completedSeq,
 				};
@@ -1320,18 +1558,18 @@ export class SessionRegistry {
 	 * definition declares, which is also what makes the picker useful before the
 	 * first prompt and while an archived transcript is dormant.
 	 */
-	async models(sessionId: string, refresh = false): Promise<ModelInfo> {
+	async models(sessionId: string, refresh = false, onUpdate?: (info: ModelInfo) => void): Promise<ModelInfo> {
 		const session = this.mustGet(sessionId);
 		const entry = this.hosts.get(session.meta.host);
 		const agent = session.meta.agent ?? entry?.config.agent;
 		const def = agentDef(entry, agent);
 		const configuredModels = this.configuredModelOptions(session.meta.host, session.meta.agent);
-		const cacheKey = JSON.stringify([session.meta.host, agent, session.meta.cwd]);
+		const cacheKey = JSON.stringify([session.meta.host, agent, session.meta.cwd, session.meta.piAccounts ?? null]);
 		const cached = this.modelCatalogs.get(cacheKey);
-		const pinned = session.meta.model && !isUnsupportedChatGptCodexModel(session.meta.model)
+		const pinned = !this.isNative(sessionId) && session.meta.model && !isUnsupportedChatGptCodexModel(session.meta.model)
 			? session.meta.model
 			: undefined;
-		const hostDefault = [this.modelPrefs.forHost(session.meta.host, agent), def?.model]
+		const hostDefault = this.isNative(sessionId) ? undefined : [this.modelPrefs.forHost(session.meta.host, agent), def?.model]
 			.find((model): model is string =>
 				typeof model === "string" && model.length > 0 && !isUnsupportedChatGptCodexModel(model));
 		const info: ModelInfo = {
@@ -1342,50 +1580,74 @@ export class SessionRegistry {
 			reasoningLevels: [],
 			pinned,
 			hostDefault,
-			resolved: this.resolveModel(session),
+			resolved: this.isNative(sessionId) ? undefined : this.resolveModel(session),
 		};
-		const initialRef = splitModel(info.pinned ?? info.resolved ?? "");
+		const previous = this.modelSnapshots.get(sessionId);
+		if (previous && previous.resolved === info.resolved && previous.pinned === info.pinned) {
+			info.current = previous.current;
+			info.reasoning = previous.reasoning;
+			info.reasoningLevels = previous.reasoningLevels;
+		}
+		const initialRef = splitModel(info.current ?? info.pinned ?? info.resolved ?? "");
 		const initialOption = info.models.find((m) => m.id === (initialRef && joinModel(initialRef)));
-		info.reasoningLevels = initialOption?.reasoningLevels ?? [];
+		info.reasoningLevels = initialOption?.reasoningLevels ?? info.reasoningLevels;
 		info.defaultReasoning = initialOption?.defaultReasoning;
 		info.reasoningDescriptions = initialOption?.reasoningDescriptions;
 		if (isReasoningLevel(initialRef?.thinking)) info.reasoning = initialRef.thinking;
 		if (!this.opened.has(sessionId)) {
-			info.detail = "the agent is not running; this choice applies when the session resumes";
+			info.detail = this.isNative(sessionId) ? "Connect the native conversation to read and change its settings" : "the agent is not running; this choice applies when the session resumes";
 			return info;
 		}
-		try {
-			const discovered = await this.readModelCatalog(sessionId, refresh);
-			info.models = discovered.models;
-			info.catalog = discovered.catalog;
-			if (configuredModels.length) {
-				const byId = new Map(info.models.map((model) => [model.id, model]));
-				for (const model of configuredModels) if (!byId.has(model.id)) byId.set(model.id, model);
-				info.models = [...byId.values()];
-			}
-			info.available = info.models.length > 0;
-			if (info.models.length) this.modelCatalogs.set(cacheKey, { models: info.models, catalog: info.catalog });
-			if (info.catalog?.detail) info.detail = info.catalog.detail;
-			if (!info.available) info.detail = "this agent does not list its models — type one instead";
-		} catch (err) {
-			info.detail = (err as Error).message;
-		}
-		// Best effort, and last: knowing what it is on now is worth having, but
-		// not at the price of failing the whole call when the list did arrive.
 		let currentOption: ModelOption | undefined;
-		try {
-			const state = await this.rpc(sessionId, { type: "get_state" });
-			const data = state.data as { model?: unknown; thinkingLevel?: unknown; atomicModelSelection?: boolean; activeModel?: string; activeThinkingLevel?: unknown } | undefined;
-			if (data?.atomicModelSelection) this.atomicModelSelection.add(sessionId);
-			currentOption = toModelOption(data?.model);
-			if (currentOption) info.current = currentOption.id;
-			if (isReasoningLevel(data?.thinkingLevel)) info.reasoning = data.thinkingLevel;
-			info.appliesNextTurn = this.isBusy(sessionId);
-			if (data?.activeModel) info.activeCurrent = `openai/${data.activeModel}`;
-			if (isReasoningLevel(data?.activeThinkingLevel)) info.activeReasoning = data.activeThinkingLevel;
-		} catch {
-			// Leave `current` absent; the phone falls back to showing the pin.
-		}
+		const update = (): void => {
+			const ref = splitModel(info.current ?? info.pinned ?? info.resolved ?? "");
+			const option = info.models.find((model) => model.id === (ref && joinModel(ref))) ?? currentOption;
+			if (option) {
+				info.reasoningLevels = option.reasoningLevels ?? [];
+				info.defaultReasoning = option.defaultReasoning;
+				info.reasoningDescriptions = option.reasoningDescriptions;
+			}
+			onUpdate?.({ ...info, refreshing: true });
+		};
+		update();
+		const catalogRequest = (async () => {
+			try {
+				const discovered = await this.readModelCatalog(sessionId, refresh);
+				info.models = discovered.models;
+				info.catalog = discovered.catalog;
+				if (configuredModels.length) {
+					const byId = new Map(info.models.map((model) => [model.id, model]));
+					for (const model of configuredModels) if (!byId.has(model.id)) byId.set(model.id, model);
+					info.models = [...byId.values()];
+				}
+				info.available = info.models.length > 0;
+				if (info.models.length) this.modelCatalogs.set(cacheKey, { models: info.models, catalog: info.catalog });
+				if (info.catalog?.detail) info.detail = info.catalog.detail;
+				if (!info.available) info.detail = "this agent does not list its models — type one instead";
+			} catch (err) {
+				info.detail = (err as Error).message;
+			}
+			update();
+		})();
+		// Publish either answer as soon as it arrives; a slow catalog must not
+		// hide the current selection, and a slow state read must not hide choices.
+		const stateRequest = (async () => {
+			try {
+				const state = await this.rpc(sessionId, { type: "get_state" });
+				const data = state.data as { model?: unknown; thinkingLevel?: unknown; atomicModelSelection?: boolean; activeModel?: string; activeThinkingLevel?: unknown } | undefined;
+				if (data?.atomicModelSelection) this.atomicModelSelection.add(sessionId);
+				currentOption = toModelOption(data?.model);
+				if (currentOption) info.current = currentOption.id;
+				if (isReasoningLevel(data?.thinkingLevel)) info.reasoning = data.thinkingLevel;
+				info.appliesNextTurn = !this.isNative(sessionId) && this.isBusy(sessionId);
+				if (data?.activeModel) info.activeCurrent = `openai/${data.activeModel}`;
+				if (isReasoningLevel(data?.activeThinkingLevel)) info.activeReasoning = data.activeThinkingLevel;
+			} catch {
+				// Leave `current` absent; the phone falls back to showing the pin.
+			}
+			update();
+		})();
+		await Promise.all([catalogRequest, stateRequest]);
 		const selectedRef = splitModel(info.current ?? info.pinned ?? info.resolved ?? "");
 		const selectedId = selectedRef ? joinModel(selectedRef) : undefined;
 		const selectedOption = info.models.find((model) => model.id === selectedId) ?? currentOption;
@@ -1395,6 +1657,7 @@ export class SessionRegistry {
 		if (!info.reasoning && isReasoningLevel(selectedRef?.thinking)) info.reasoning = selectedRef.thinking;
 		const warning = this.proxyWarning(info.current ?? info.resolved);
 		if (warning) info.detail = info.detail ? `${info.detail}. ${warning}` : warning;
+		this.modelSnapshots.set(sessionId, info);
 		return info;
 	}
 
@@ -1433,7 +1696,8 @@ export class SessionRegistry {
 			? { type: "get_available_models", extensionCommand: extension, action: "list", refresh }
 			: { type: "get_available_models", refresh });
 		if (res.success === false) throw new Error(String(res.error ?? "Model discovery failed"));
-		const data = res.data as { models?: unknown; catalog?: ModelInfo["catalog"]; atomicModelSelection?: boolean } | undefined;
+		const data = res.data as { models?: unknown; catalog?: ModelInfo["catalog"]; atomicModelSelection?: boolean; contextWindowUpdated?: boolean } | undefined;
+		if (data?.contextWindowUpdated) this.contextUsage.refresh(sessionId);
 		if (data?.atomicModelSelection) this.atomicModelSelection.add(sessionId);
 		if (!Array.isArray(data?.models)) throw new Error("The agent returned an invalid model catalog");
 		const models = data.models.map(toModelOption).filter((m): m is ModelOption => !!m && !isUnsupportedChatGptCodexModel(m.id));
@@ -1444,25 +1708,81 @@ export class SessionRegistry {
 		return { models, catalog: data.catalog ?? { source: "registry", stale: false } };
 	}
 
-	setModel(sessionId: string, model: string, forNewSessions = false): Promise<ModelInfo> {
+	async setModel(sessionId: string, model: string, forNewSessions = false): Promise<ModelInfo> {
+        if(this.isNative(sessionId) && forNewSessions) throw new Error("Native model settings apply to this conversation only");
+        const session = this.mustGet(sessionId), provider = splitModel(model)?.provider;
+        if (provider && session.meta.piAccounts && !session.meta.piAccounts[provider] && this.piAccounts?.manages(session.meta.host, session.meta.agent ?? "pi")) {
+            const id = this.piAccounts.snapshot().defaults?.[provider];
+            if (id) { await this.selectPiAccount(sessionId, id, model, forNewSessions); return this.models(sessionId); }
+        }
 		return this.serializeModelChange(sessionId, () => this.changeModelSelection(sessionId, model, undefined, forNewSessions));
 	}
 
 	setReasoning(sessionId: string, level: ReasoningLevel | "default", forNewSessions = false): Promise<ModelInfo> {
+        if(this.isNative(sessionId) && forNewSessions) return Promise.reject(new Error("Native model settings apply to this conversation only"));
 		if (level !== "default" && !isReasoningLevel(level)) return Promise.reject(new Error(`unknown reasoning level "${String(level)}"`));
 		return this.serializeModelChange(sessionId, () => this.changeModelSelection(sessionId, undefined, level, forNewSessions));
 	}
 
 	private serializeModelChange(sessionId: string, change: () => Promise<ModelInfo>): Promise<ModelInfo> {
-		const result = (this.modelChanges.get(sessionId) ?? Promise.resolve()).catch(() => {}).then(change);
+		const result = (this.modelChanges.get(sessionId) ?? Promise.resolve()).catch(() => {}).then(async () => {
+			this.contextUsage.selection(sessionId, true);
+			try { return await change(); }
+			finally { this.contextUsage.selection(sessionId, false); }
+		});
 		this.modelChanges.set(sessionId, result);
 		void result.finally(() => { if (this.modelChanges.get(sessionId) === result) this.modelChanges.delete(sessionId); }).catch(() => {});
 		return result;
 	}
 
+ private async changeNativeModelSelection(sessionId:string,wanted:string|undefined,effort:ReasoningLevel|"default"|undefined):Promise<ModelInfo> {
+  const session=this.mustGet(sessionId);
+  this.assertNativeWritable(session);
+  if(!this.opened.has(sessionId)) throw new Error("Connect the native conversation before changing its settings");
+  const available=await this.models(sessionId,true);
+  const observed=this.requireNativeSuccess(await this.rpc(sessionId,{type:"get_state"}));
+  if(observed.native) this.recordNativeState(sessionId,observed.native as import("./protocol.js").NativeCodexState);
+  const current=toModelOption(observed.model);
+  const requested=wanted?.trim() ?? current?.id;
+  if(!requested) throw new Error("Native conversation did not report its current model");
+  const matched=matchModel(requested,available.models);
+  if(matched==="ambiguous") throw new Error("Name the model as provider/id");
+  const ref=splitModel(requested) ?? (matched && splitModel(matched.id));
+  if(!ref) throw new Error("Name the model as provider/id");
+  const option=matched || undefined;
+  const explicit=effort ?? ref.thinking;
+  let reasoning=explicit==="default" ? option?.defaultReasoning : explicit ?? (isReasoningLevel(observed.thinkingLevel) ? observed.thinkingLevel : undefined);
+  if(explicit==="default" && !reasoning) throw new Error("The daemon has not advertised a default effort for this model");
+  if(reasoning && option?.reasoningLevels && !option.reasoningLevels.includes(reasoning)) {
+   if(explicit) throw new Error(`The model does not support reasoning level "${reasoning}"`);
+   reasoning=option.defaultReasoning;
+  }
+  const history=new McodexHistory(this.config,this.config.stateDir);
+  if(session.meta.publicHost && history.enabled(session.meta.publicHost)) {
+   await this.claimNativeOwner(sessionId);
+   await history.validate(session.meta.publicHost,this.agentSessionFiles.get(sessionId)!);
+  }
+  // The native daemon owns settings and concurrent terminal clients. A refused
+  // change or mismatch never writes a stale previous pair back to that daemon.
+  this.requireNativeSuccess(await this.rpc(sessionId,{type:"set_model",provider:ref.provider,modelId:ref.modelId,reasoning}));
+  const confirmed=this.requireNativeSuccess(await this.rpc(sessionId,{type:"get_state"}));
+  if(confirmed.native) this.recordNativeState(sessionId,confirmed.native as import("./protocol.js").NativeCodexState);
+  const actual=toModelOption(confirmed.model);
+  if(actual?.id!==joinModel(ref) || (reasoning && confirmed.thinkingLevel!==reasoning)) throw new Error("Native settings changed concurrently. Refresh to see the conversation's current settings.");
+  this.observedModels.set(sessionId,actual.id);
+  session.meta.model=undefined;
+  this.updateMeta(sessionId,{model:undefined,observedModel:actual.id});
+  this.contextUsage.model(sessionId,actual.id);
+  this.contextUsage.refresh(sessionId);
+  this.emitRoster();
+  return this.models(sessionId,true);
+ }
+
 	/** Persist the confirmed pair; serialize device races and undo partial legacy switches. */
 	private async changeModelSelection(sessionId: string, wanted: string | undefined, effort: ReasoningLevel | "default" | undefined, forNewSessions: boolean): Promise<ModelInfo> {
 		const session = this.mustGet(sessionId);
+        if(this.isNative(sessionId)) return this.changeNativeModelSelection(sessionId,wanted,effort);
+        if (session.meta.piAccountSwitch) throw new Error("Finish or cancel the account switch before changing models.");
 		const before = await this.models(sessionId);
 		const previousId = before.current ?? before.pinned ?? before.resolved;
 		const requested = wanted?.trim() ?? previousId ?? "";
@@ -1523,6 +1843,8 @@ export class SessionRegistry {
 			}
 		}
 		session.meta.model = pin;
+		this.contextUsage.model(sessionId, joinModel(ref));
+		this.contextUsage.refresh(sessionId);
 		this.updateMeta(sessionId, { model: pin });
 		const agent = session.meta.agent ?? this.hosts.get(session.meta.host)?.config.agent;
 		if (forNewSessions) this.modelPrefs.setHost(session.meta.host, pin, agent);
@@ -1561,7 +1883,7 @@ export class SessionRegistry {
 		await this.waitUntilOpened(sessionId, 20_000);
 		const state = await this.rpc(sessionId, { type: "get_state" });
 		if ((state.data as { isStreaming?: boolean })?.isStreaming === false && !this.isBusy(sessionId) && !session.meta.pendingPrompt && session.meta.task) {
-			if (session.meta.task.status === "running") this.setTask(sessionId, { status: "partial", remainingWork: "The restored agent is idle; inspect its saved output before claiming task completion." });
+			if (session.meta.task.status === "running") this.endTurnWithoutOutcome(sessionId, "The restored agent is idle; inspect its saved output before claiming task completion.");
 			this.setTask(sessionId, { turnEnded: true });
 		}
 	}
@@ -1579,6 +1901,55 @@ export class SessionRegistry {
 		this.updateMeta(sessionId, { workflowVersion: version });
 		if (version === "2026-09-17.1") this.workflowReload.delete(sessionId);
 	}
+	/**
+	 * Watches that will wake a session, as the control plane counts them. Set
+	 * there because it owns the watches; this file must not import them.
+	 */
+	private watchedDependencies?: (sessionId: string) => boolean;
+	setDependencyProbe(probe: (sessionId: string) => boolean): void {
+		this.watchedDependencies = probe;
+	}
+	/**
+	 * Whether work this session is waiting on is still out: a child still at it,
+	 * or a watch that will wake it. While there is, a turn that ends without an
+	 * outcome is a pause in the task, not its result.
+	 */
+	hasPendingDependencies(sessionId: string): boolean {
+		const children = this.children(sessionId).some(s => this.isBusy(s.meta.sessionId) || s.meta.pendingPrompt || s.meta.task?.status === "waiting");
+		return children || (this.watchedDependencies?.(sessionId) ?? false);
+	}
+	/**
+	 * The turn ended and the agent reported no outcome. With dependencies still
+	 * out it is waiting for them — a parent's watch must not fire on it, as it
+	 * did on 2026-10-11 when a child acknowledged a clarification while its
+	 * endpoint jobs were still running.
+	 *
+	 * Otherwise only a delegated task owes an outcome, and is partial without
+	 * one. A chat the user started answers them in the transcript: once its
+	 * agent had called `session_result`, every later reply ended "partial —
+	 * without recording a task outcome", and a watch on the chat quoted that
+	 * instead of the answer. There the task is dropped, and the chat is a chat
+	 * again until it next reports or waits.
+	 */
+	private endTurnWithoutOutcome(sessionId: string, remainingWork: string): void {
+		if (this.hasPendingDependencies(sessionId)) this.setTask(sessionId, { status: "waiting", remainingWork: "Waiting for watched dependencies; resume and verify outputs when woken." });
+		else if (this.mustGet(sessionId).meta.createdBy === "agent") this.setTask(sessionId, { status: "partial", remainingWork });
+		else this.clearTask(sessionId);
+	}
+	private clearTask(sessionId: string): void {
+		this.mustGet(sessionId).meta.task = undefined;
+		this.updateMeta(sessionId, { task: undefined });
+		this.emitRoster();
+	}
+	/**
+	 * The task id a new instruction runs under. A message to a session whose
+	 * task is unfinished — a clarification while its job runs — continues that
+	 * task, so watches on it stay valid; after an outcome it starts a new one.
+	 */
+	private taskIdFor(session: SessionLog, origin: "user" | "wake" | undefined): string {
+		const task = session.meta.task;
+		return task && (origin === "wake" || ["queued", "running", "waiting"].includes(task.status)) ? task.id : randomUUID();
+	}
 	setTask(sessionId: string, patch: Partial<import("./protocol.js").TaskInfo>): import("./protocol.js").TaskInfo {
 		const session = this.mustGet(sessionId);
 		const task = { id: randomUUID(), status: "running" as const, ...session.meta.task, ...patch, ...(["running", "queued"].includes(patch.status ?? "") ? { turnEnded: false } : {}), updatedAt: Date.now() };
@@ -1593,17 +1964,38 @@ export class SessionRegistry {
 		session.meta.pendingPrompt = message;
 		session.meta.pendingOrigin = origin;
 		this.updateMeta(sessionId, { pendingPrompt: message, pendingOrigin: origin });
-		this.setTask(sessionId, { id: origin === "wake" ? session.meta.task?.id ?? randomUUID() : randomUUID(), status: "queued", summary: undefined, artifacts: undefined, remainingWork: undefined });
+		this.setTask(sessionId, { id: this.taskIdFor(session, origin), status: "queued", summary: undefined, artifacts: undefined, remainingWork: undefined });
+	}
+	setWakeRetry(sessionId: string, wakeRetry: SessionLogMeta["wakeRetry"]): void {
+		this.mustGet(sessionId).meta.wakeRetry = wakeRetry;
+		this.updateMeta(sessionId, { wakeRetry });
 	}
 	clearQueuedPrompt(sessionId: string): void {
 		const session = this.mustGet(sessionId);
 		session.meta.pendingPrompt = undefined;
-		this.updateMeta(sessionId, { pendingPrompt: undefined });
+		session.meta.wakeRetry = undefined;
+		this.updateMeta(sessionId, { pendingPrompt: undefined, wakeRetry: undefined });
 	}
 
 	async create(opts: CreateOptions): Promise<SessionLog> {
+        const publicConfig = this.hosts.get(opts.host)?.config;
+        if(publicConfig?.mcodexNodes?.length && (opts.agent ?? publicConfig.agent)==="codex") {
+            // An existing thread runs where its history is owned, as adoption
+            // does. Any node with a free allocation would resume it against
+            // another home, or have every prompt refused by ownership.
+            if(opts.threadId) {
+                const owned=await this.nativeThreadOwner(opts.host,opts.threadId);
+                return this.create({...opts,host:`${opts.host}@${owned.node}`,agent:"codex",
+                    history:opts.history ?? {kind:"codex",agent:"codex",threadId:opts.threadId,through:0}});
+            }
+            if(publicConfig.mcodexNewSessions!==false) {
+                const node=await chooseMcodexNode(publicConfig);
+                return this.create({...opts,host:`${opts.host}@${node}`,agent:"codex"});
+            }
+        }
 		const entry = this.hosts.get(opts.host);
 		if (!entry) throw new Error(`unknown host "${opts.host}"`);
+        if(entry.config.runner==="mcodex" && opts.model!==undefined) throw new Error("Choose native conversation settings after the session connects");
 		if (opts.agent && !entry.config.agentDefs[opts.agent]) {
 			const known = Object.keys(entry.config.agentDefs).sort().join(", ");
 			throw new Error(`host "${opts.host}" cannot run agent "${opts.agent}" — it runs: ${known}`);
@@ -1613,6 +2005,7 @@ export class SessionRegistry {
 		if (opts.parentId && !parent) throw new Error(`unknown parent session "${opts.parentId}"`);
 
 		const agent = opts.agent ?? entry.config.agent;
+		const bindings = await this.piAccounts?.bindings(opts.host, agent, parent && this.piAccounts?.manages(parent.host, parent.agent ?? "pi") ? parent.piAccounts : undefined, opts.piAccountId);
 		const refusal = await this.startCheck?.(opts.host, agent);
 		if (refusal) throw new Error(refusal);
 		const canUseSsh = this.sshAgentHosts().some(item => item.host === opts.host && item.agent === agent);
@@ -1644,7 +2037,7 @@ export class SessionRegistry {
 			throw new Error(`"${cwd}" is not a directory — a working directory starts with / or ~, and the box is optional`);
 		}
 
-		if (opts.createdBy === "agent" && opts.cwd) {
+		if (opts.createdBy === "agent" && opts.cwd && !opts.nativeSubagent) {
 			if (entry.config.runner === "local") {
 				const path = cwd === "~" ? process.env.HOME! : cwd.startsWith("~/") ? join(process.env.HOME!, cwd.slice(2)) : cwd;
 				if (!existsSync(path) || !statSync(path).isDirectory()) throw new Error(`cwd is not a directory on ${opts.host}: ${cwd}`);
@@ -1657,12 +2050,16 @@ export class SessionRegistry {
 		const depth = parent ? (parent.depth ?? 0) + 1 : 0;
 		const meta: PersistedMeta = {
 			task: opts.task,
+            piAccounts: bindings,
 			pendingPrompt: opts.pendingPrompt,
 			sessionId,
 			host: opts.host,
+            publicHost: entry.config.publicHost,
+            native: entry.config.runner === "mcodex" ? {node:entry.config.mcodexNode, ...(opts.nativeSubagent ? {subagent:opts.nativeSubagent,threadId:opts.threadId} : {})} : undefined,
 			targetCluster,
 			cwd,
 			title: opts.title,
+			titleSource: opts.title ? opts.titleSource ?? (opts.parentId ? "parent" : "user") : undefined,
 			createdAt: Date.now(),
 			parentId: opts.parentId,
 			// A session with no parent is the root of its own tree. Recording that
@@ -1680,11 +2077,16 @@ export class SessionRegistry {
 		// Before the id is handed out and before any allocation is asked for:
 		// a refusal now is one sentence, a refusal at spawn is a queue wait spent
 		// on a child that cannot start.
-		if (opts.model !== undefined) meta.model = this.resolvePin(opts.host, agent, opts.model);
+		if (opts.piAccountId && this.piAccounts) {
+            const selected = this.piAccounts.account(opts.piAccountId);
+            const configured = opts.model ?? this.hostModel(opts.host, agent);
+            if (configured && splitModel(configured)?.provider !== selected.provider) throw new Error("Choose an account for the default model's provider, or choose the account inside the new chat.");
+        }
+        if (opts.model !== undefined) meta.model = this.resolvePin(opts.host, agent, opts.model);
 		if (opts.effortReason) meta.effortReason = opts.effortReason.slice(0, 400);
 		// Every session gets a credential, not just agent-created ones: the phone's
 		// own session is exactly the one you want to be able to delegate from.
-		if (this.config.agentControl.enabled) {
+		if (this.config.agentControl.enabled && !opts.nativeSubagent) {
 			meta.controlToken = this.controlTokens.mint(sessionId, depth).token;
 		}
 		if (opts.threadId) {
@@ -1699,9 +2101,7 @@ export class SessionRegistry {
 
 		// Bringing up an allocation can take minutes. Do it in the background so
 		// the client gets its sessionId immediately and watches `status` events.
-		void this.openSession(session).catch((err) => {
-			this.dead(session, (err as Error).message);
-		});
+		void this.openSession(session).catch((err) => this.failOpen(session, err as Error));
 		return session;
 	}
 
@@ -1731,49 +2131,76 @@ export class SessionRegistry {
 	 * start blank.
 	 */
 	private agentArgv(entry: HostEntry, session: SessionLog): string[] {
-		return buildAgentArgv(entry.config, {
+		const argv = buildAgentArgv(entry.config, {
 			targetCluster: session.meta.targetCluster,
 			agent: session.meta.agent,
-			model: this.resolveModel(session),
+			model: entry.config.runner === "mcodex" ? undefined : this.resolveModel(session),
 			resume: this.agentSessionFiles.get(session.meta.sessionId),
 			delegation: this.config.agentControl.enabled,
+			depth: session.meta.depth,
+			maxDepth: this.config.agentControl.maxDepth,
 			watches: this.config.watches.enabled,
 		});
+        return session.meta.piAccounts && this.piAccounts?.manages(session.meta.host, session.meta.agent ?? "pi")
+            ? this.piAccounts.launcher(session.meta.piAccounts, argv) : argv;
 	}
 
 	/** Ensure the runner has a child for this session, and we are attached to it. */
-	private async openSession(session: SessionLog): Promise<void> {
+	private async openSession(session: SessionLog, opts?: { probeOnly?: boolean }): Promise<void> {
+        this.assertNativeWritable(session, true);
+        await this.prepareNativeHome(session);
+        if (!session.meta.piAccounts && this.piAccounts?.manages(session.meta.host, session.meta.agent ?? "pi")) {
+            await this.piAccounts.bindings(session.meta.host, session.meta.agent ?? "pi");
+            this.updatePiMeta(session.meta.sessionId, { piAccounts: { ...this.piAccounts.snapshot().legacy } });
+        }
 		const entry = this.hosts.get(session.meta.host);
 		if (!entry) throw new Error(`unknown host "${session.meta.host}"`);
 		const report = this.reporterFor(session);
 
-		await entry.link.ensure(report);
-
-		entry.link.send({
+		await entry.link.ensure(report, session.meta.native?.subagent ? {probeOnly:true} : opts);
+		// An archive, deletion or shutdown may have completed while the link was starting.
+		if (this.stopping || this.sessions.get(session.meta.sessionId) !== session || session.state === "archived" || session.state === "dead") return;
+		this.openRefusals.delete(session);
+		// A move may have acquired its fence while startup awaited the link.
+		this.assertNativeWritable(session, true);
+		if (this.isNative(session.meta.sessionId)) this.nativeOpening.add(session.meta.sessionId);
+		const sent = entry.link.send({
 			type: "open",
 			sessionId: session.meta.sessionId,
 			cwd: session.meta.cwd,
-			env: { ...entry.runner.childEnv(this.childSession(session)), ...(session.meta.targetCluster ? { AGENT_REMOTE_TARGET_CLUSTER: session.meta.targetCluster } : {}) },
+			env: { ...entry.runner.childEnv(this.childSession(session)), ...this.nativeRuntimeEnv(session), ...(session.meta.targetCluster ? { AGENT_REMOTE_TARGET_CLUSTER: session.meta.targetCluster } : {}) },
 			argv: this.agentArgv(entry, session),
 		});
+		if (!sent) this.refuseOpen(session, "the runner link went down before the agent could start");
 	}
 
 	/** Re-establish every live session on a host after the link came back. */
 	private async reattachAll(hostName: string): Promise<void> {
+		if (this.nativeMaintenanceHosts.has(hostName)) return;
 		const entry = this.hosts.get(hostName);
 		if (!entry) return;
+        this.flushNativeDetaches(hostName);
 		for (const session of this.sessions.values()) {
-			if (session.meta.host !== hostName || session.state === "dead" || session.meta.pendingPrompt) continue;
+			if (this.nativeOwner(session)?.handoff) continue;
+			if (session.meta.host !== hostName || session.state === "dead" || session.meta.pendingPrompt || this.accountChanges.has(session.meta.sessionId)) continue;
 			if (session.state === "archived") {
 				// An archive requested while the link was down may have missed its
 				// close. Do not reattach it; clean up the remote child if it survived.
-				entry.link.send({ type: "close", sessionId: session.meta.sessionId });
+				// Only one the runner says it still holds: closing every archived
+				// session on every reconnect sent 177 closes to a cluster host each time, and
+				// every one came back as "no such session".
+				if(entry.config.runner !== "mcodex") {
+					if (entry.link.holds(session.meta.sessionId)) entry.link.send({ type: "close", sessionId: session.meta.sessionId });
+				}
+                else if(this.metas.get(session.meta.sessionId)?.nativeDetachPending) entry.link.send({type:"open",sessionId:session.meta.sessionId,attachOnly:true,cwd:session.meta.cwd,
+                    env:{...entry.runner.childEnv(this.childSession(session)),...this.nativeRuntimeEnv(session)},argv:this.agentArgv(entry,session)});
 				continue;
 			}
 			// A prompt may have opened its own session while the reconnect loop
 			// was sleeping. It already belongs to this connection; leave its new
 			// in-flight turn intact and restore only the remaining sessions.
 			if (this.opened.has(session.meta.sessionId)) continue;
+			if (this.nativeOpening.has(session.meta.sessionId)) continue;
 			this.status(session, "reconnecting", "re-attaching");
 			// `open` is idempotent — it resumes an existing child rather than
 			// spawning a second one — and its reply says which child we got and
@@ -1781,26 +2208,391 @@ export class SessionRegistry {
 			// `opened` handler): only it can tell a surviving child, whose
 			// backlog we want, from a fresh one, whose numbering starts over.
 			// Asking here as well meant asking blind, and asking twice.
-			entry.link.send({
+			this.openRefusals.delete(session);
+			if (this.isNative(session.meta.sessionId)) this.nativeOpening.add(session.meta.sessionId);
+			const sent = entry.link.send({
 				type: "open",
 				sessionId: session.meta.sessionId,
 				cwd: session.meta.cwd,
-				env: { ...entry.runner.childEnv(this.childSession(session)), ...(session.meta.targetCluster ? { AGENT_REMOTE_TARGET_CLUSTER: session.meta.targetCluster } : {}) },
+				env: { ...entry.runner.childEnv(this.childSession(session)), ...this.nativeRuntimeEnv(session), ...(session.meta.targetCluster ? { AGENT_REMOTE_TARGET_CLUSTER: session.meta.targetCluster } : {}) },
 				argv: this.agentArgv(entry, session),
 			});
+			if (!sent) this.refuseOpen(session, "the runner link went down before the agent could start");
 		}
 	}
 
+ private nativeMoves = new Map<string, {action:"move"|"retry"|"cancel";target?:string;work:Promise<void>}>();
+ private nativeOpening = new Set<string>();
+ private nativeMaintenanceHosts = new Set<string>();
+ private nativeStderr = new Map<string, string>();
+ private nativeReopens = new Map<string, {attempts:number;timer?:NodeJS.Timeout;openedAt?:number}>();
+ /**
+  * Bring back an adapter that exited while its session was live.
+  *
+  * Without this the session stayed "reconnecting" and busy with nothing
+  * scheduled to change either, and a startup refusal never reached the phone.
+  */
+ private reopenNative(session:SessionLog,hostName:string,reason:string):void {
+  const id=session.meta.sessionId, entry=this.hosts.get(hostName);
+  // A move detaches on purpose and waits for exactly this exit. A runner that
+  // is itself going away is restored by reattachAll once the link is back.
+  if(this.nativeMaintenanceHosts.has(hostName) || this.nativeOwner(session)?.handoff || !entry?.link.connected || this.releasing.has(hostName)) {
+   this.status(session,"reconnecting",reason);
+   return;
+  }
+  const reopen=this.nativeReopens.get(id) ?? {attempts:0};
+  clearTimeout(reopen.timer);
+  if(reopen.openedAt && Date.now()-reopen.openedAt>=NATIVE_REOPEN_STABLE_MS) reopen.attempts=0;
+  reopen.openedAt=undefined;
+  const delay=NATIVE_REOPEN_DELAYS_MS[reopen.attempts];
+  if(delay===undefined) {this.cancelNativeReopen(id);this.dead(session,reason);return;}
+  reopen.attempts++;
+  this.nativeReopens.set(id,reopen);
+  this.status(session,"reconnecting",`${reason} — reconnecting`);
+  reopen.timer=setTimeout(()=>{
+   reopen.timer=undefined;
+   if(this.stopping || this.sessions.get(id)!==session || session.state==="archived" || session.state==="dead") return;
+   // The link can disappear during the delay or prepareNativeHome's awaits.
+   // An automatic adapter retry may only rejoin an existing allocation.
+   void this.ensureAttached(id,{probeOnly:true}).catch(error=>this.reopenNative(session,hostName,(error as Error).message));
+  },delay);
+  reopen.timer.unref?.();
+ }
+ private liveNativeSessions(hostName:string):SessionLog[] {
+  return [...this.sessions.values()].filter(session=>session.meta.host===hostName && session.state!=="archived" && session.state!=="dead");
+ }
+ private cancelNativeReopen(sessionId:string):void {
+  clearTimeout(this.nativeReopens.get(sessionId)?.timer);
+  this.nativeReopens.delete(sessionId);
+ }
+ private assertNativeWritable(session: SessionLog, viewing = false): void {
+  if (!viewing && session.meta.native?.subagent?.readOnly) {
+   throw new Error(session.meta.native.subagent.reason ?? "This Codex subagent is read-only. Send instructions in its parent conversation.");
+  }
+  if (this.nativeMaintenanceHosts.has(session.meta.host) || this.nativeOwner(session)?.handoff) {
+   throw new Error("Conversation maintenance is incomplete. Retry or recover the move in Details before writing.");
+  }
+ }
+ /** Detach subscriptions without interrupting native turns or killing adapters. */
+ private async detachNativeForHandoff(hosts: string[]): Promise<void> {
+  const sessions = [...this.sessions.values()].filter(session => hosts.includes(session.meta.host) && this.isNative(session.meta.sessionId));
+  for (const session of sessions) {
+   if (this.nativeOpening.has(session.meta.sessionId)) throw new Error("Codex is still connecting. Wait for it to finish before moving the conversation.");
+   if (this.isBusy(session.meta.sessionId)) throw new Error("Finish active work on both nodes before moving the conversation");
+  }
+  for (const session of sessions) {
+   const id = session.meta.sessionId, entry = this.hosts.get(session.meta.host);
+   if (!this.opened.has(id) || !entry?.link.connected) continue;
+   const data = this.requireNativeSuccess(await this.rpc(id, {type:"get_state"}));
+   const native = data.native as import("./protocol.js").NativeCodexState | undefined;
+   if (!native || native.turnId || native.busyUnknown || native.requests?.length || (Array.isArray(native.queue) && native.queue.length)) {
+    throw new Error("Codex has active or unresolved work. Finish it before moving the conversation.");
+   }
+   this.requireNativeSuccess(await this.rpc(id, {type:"detach"}));
+   const deadline = Date.now() + 10_000;
+   while (this.opened.has(id) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+   if (this.opened.has(id)) throw new Error("A Codex subscription is still active; no work was interrupted. Retry after it finishes.");
+  }
+ }
+ private nativeOwner(session:SessionLog):CodexOwnership|undefined {
+  const host=session.meta.publicHost, thread=this.agentSessionFiles.get(session.meta.sessionId);
+  return host && this.config.hosts[host]?.mcodexNodes?.length && thread && this.isNative(session.meta.sessionId) ? new McodexHistory(this.config,this.config.stateDir).ownership(host).get(thread) : undefined;
+ }
+ private applyNativeOwner(host:string,thread:string,owner:CodexOwnership):void {
+  for(const session of this.sessions.values()) {
+   if(session.meta.publicHost!==host || this.agentSessionFiles.get(session.meta.sessionId)!==thread) continue;
+   const id=session.meta.sessionId;
+   const native={...session.meta.native,threadId:thread,handoff:owner.handoff,handoffAvailable:this.config.hosts[host]?.mcodexHandoff === true};
+   // Rebind only after activation finished. Until then every old route is fenced.
+   const nextHost=owner.handoff ? session.meta.host : `${host}@${owner.sourceId}`;
+   if(nextHost!==session.meta.host) {
+    this.opened.delete(id); this.streaming.delete(id); this.awaitingTurn.delete(id);
+    this.failPendingRpc(id,"Conversation moved to another node");
+    this.contextUsage.disconnect(id);
+    Object.assign(native,{node:owner.sourceId,codexHome:owner.codexHome,requests:[],queue:[],turnId:null});
+   }
+   this.updateMeta(id,{host:nextHost,native});
+   session.meta.host=nextHost; session.meta.native=native;
+   this.emit(id,session.append({type:"event",sessionId:id,event:{type:"native_state",data:native}}));
+  }
+  this.emitRoster();
+ }
+ async nativeHandoff(sessionId:string,action:"move"|"retry"|"cancel",automaticTarget?:string):Promise<void> {
+  if(!this.isNative(sessionId)) throw new Error("This session has no native conversation");
+  const session=this.mustGet(sessionId), host=session.meta.publicHost!, thread=this.agentSessionFiles.get(sessionId);
+  if(session.meta.native?.subagent || Object.keys(session.meta.native?.children ?? {}).length) throw new Error("Moving a native subagent tree is not supported. Keep this conversation on its current node.");
+  if(!thread) throw new Error("Conversation has not been initialized");
+  if(action === "move" && !this.config.hosts[host]?.mcodexHandoff) throw new Error("Cross-node handoff is not enabled on this host yet");
+  const key=`${host}/${thread}`, pending=this.nativeMoves.get(key);
+  if(pending) {
+   if(pending.action!==action || pending.target!==automaticTarget) throw new Error(`Cannot ${action} while ${pending.action} is in progress. This action was not performed; wait for it to finish before trying again.`);
+   await pending.work; return;
+  }
+  const work=(async()=>{
+   const service=new McodexHandoff(this.config), owner=service.history.ownership(host).get(thread);
+   if(!owner) throw new Error("Conversation ownership is not initialized");
+   if(action !== "move" && !owner.handoff) { this.applyNativeOwner(host,thread,owner); return; }
+   if(action==="move" && !owner.handoff && this.isBusy(sessionId)) throw new Error("Finish or stop the current turn before moving the conversation");
+   const target=owner.handoff?.target ?? automaticTarget ?? (action==="move" ? await service.destination(host,owner.sourceId,false) : undefined);
+   if (!target) throw new Error("No other mcodex allocation is ready. Start mcodex on the destination node first.");
+   const homes = [owner.handoff?.source ?? owner.sourceId, target].map(node => `${host}@${node}`);
+   if (homes.some(home => this.nativeMaintenanceHosts.has(home))) throw new Error("Another conversation is being moved on these nodes");
+   homes.forEach(home => this.nativeMaintenanceHosts.add(home));
+   try {
+    await this.detachNativeForHandoff(homes);
+    await service.move(host,thread,action,target,current=>this.applyNativeOwner(host,thread,current));
+   } finally {
+    homes.forEach(home => this.nativeMaintenanceHosts.delete(home));
+    // Maintenance may have put both links to sleep. Rejoin existing compute
+    // for all unfenced views, including unrelated conversations on either node.
+    for (const candidate of this.sessions.values()) {
+     if (!homes.includes(candidate.meta.host) || candidate.state === "archived" || candidate.state === "dead" || this.nativeOwner(candidate)?.handoff) continue;
+     void this.ensureAttached(candidate.meta.sessionId,{probeOnly:true}).catch(error=>this.log(`[native] post-handoff reattach: ${(error as Error).message}`));
+    }
+   }
+  })();
+  this.nativeMoves.set(key,{action,target:automaticTarget,work});
+  try { await work; } finally { this.nativeMoves.delete(key); }
+ }
+ private async prepareNativeHome(session:SessionLog):Promise<void> {
+  if(!this.isNative(session.meta.sessionId)) return;
+  // Parent-managed threads must never be independently migrated or scheduled.
+  if(session.meta.native?.subagent || Object.keys(session.meta.native?.children ?? {}).length) return;
+  const owner=this.nativeOwner(session);
+  if(!owner) return;
+  if(owner.handoff) {
+   this.applyNativeOwner(session.meta.publicHost!,owner.threadId,owner);
+   throw new Error("Conversation handoff is incomplete. Retry or recover it in Details.");
+  }
+  if(session.meta.host!==`${session.meta.publicHost}@${owner.sourceId}`) this.applyNativeOwner(session.meta.publicHost!,owner.threadId,owner);
+  if(this.opened.has(session.meta.sessionId)) return;
+  if(!this.config.hosts[session.meta.publicHost!]?.mcodexHandoff) return;
+  const target=await new McodexHandoff(this.config).destination(session.meta.publicHost!,owner.sourceId,true);
+  if(target) await this.nativeHandoff(session.meta.sessionId,"move",target);
+ }
+ private nativeRuntimeEnv(session:SessionLog):Record<string,string> {
+  if(!this.isNative(session.meta.sessionId)) return {};
+  const interrupted=this.metas.get(session.meta.sessionId)?.nativeInterrupted;
+  const handoff=this.nativeOwner(session)?.lastHandoff;
+  return {AGENT_REMOTE_SESSION_ID:session.meta.sessionId,
+   ...(session.meta.native?.subagent ? {AGENT_REMOTE_CODEX_PARENT_THREAD_ID:session.meta.native.subagent.parentThreadId,AGENT_REMOTE_CODEX_READ_ONLY:"1"} : {}),
+   ...(handoff ? {AGENT_REMOTE_CODEX_HANDOFF:handoff}: {}),
+   ...(interrupted ? {AGENT_REMOTE_CODEX_INTERRUPTED_TURN_ID:interrupted.turnId,AGENT_REMOTE_CODEX_INTERRUPTED_GENERATION:interrupted.generation}: {})};
+ }
+ private rememberNativeInterruption(session:SessionLog):void {
+  if(!this.isNative(session.meta.sessionId) || session.state==="archived" || session.state==="dead") return;
+  const native=session.meta.native;
+  if(native?.subagent) return;
+  if(typeof native?.threadId!=="string" || typeof native.turnId!=="string" || !native.turnId || typeof native.generation!=="string") return;
+  const nativeInterrupted={threadId:native.threadId,turnId:native.turnId,generation:native.generation,at:Date.now()};
+  this.updateMeta(session.meta.sessionId,{nativeInterrupted});
+  this.interruptedTurns.add(session.meta.sessionId);
+ }
+ private nativeClaims=new Map<string,Promise<void>>();
+ private claimNativeOwner(sessionId:string):Promise<void> {
+  const pending=this.nativeClaims.get(sessionId);if(pending) return pending;
+  const session=this.mustGet(sessionId);
+  const host=session.meta.publicHost;
+  const native=session.meta.native;
+  if(native?.subagent) return Promise.resolve();
+  const history=new McodexHistory(this.config,this.config.stateDir);
+  if(!host || !history.enabled(host)) return Promise.resolve();
+  if(typeof native?.threadId!=="string" || typeof native.codexHome!=="string" || typeof native.node!=="string") return Promise.reject(new Error("Native thread ownership is not initialized"));
+  const pinned=history.ownership(host).get(native.threadId);
+  if(!pinned && (session.meta.history || (native.createdHere!==true && this.metas.get(sessionId)?.nativeCreatedThreadId!==native.threadId))) return Promise.reject(new Error("Unowned resumed Codex history requires an explicit source selection"));
+  const promise=history.claimNew(host,native.threadId,native.node,native.codexHome).then(()=>{});
+  this.nativeClaims.set(sessionId,promise);
+  void promise.finally(()=>{if(this.nativeClaims.get(sessionId)===promise)this.nativeClaims.delete(sessionId);}).catch(()=>{});
+  return promise;
+ }
+ private isNative(sessionId:string):boolean {
+  const session=this.sessions.get(sessionId);
+  return !!session && this.hosts.get(session.meta.host)?.config.runner==="mcodex";
+ }
+ private requireNativeSuccess(response:Record<string,unknown>):Record<string,unknown> {
+  if(response.success===false) {
+   const detail=response.error as {message?:string;code?:string}|undefined;
+   throw Object.assign(new Error(typeof response.error==="string" ? response.error : detail?.message ?? "Native request failed"),{code:response.code ?? detail?.code});
+  }
+  return (response.data ?? {}) as Record<string,unknown>;
+ }
+ private nativeChildRegistrations=new Map<string,Promise<SessionLog|undefined>>();
+ private nativeChildLinks=new Map<string,string>();
+ private async registerNativeSubagent(parentId:string,event:Record<string,unknown>):Promise<SessionLog|undefined> {
+  const parent=this.sessions.get(parentId);
+  if(!parent || !this.isNative(parentId) || parent.state==="archived" || parent.state==="dead") return;
+  const parentThread=this.agentSessionFiles.get(parentId) ?? parent.meta.native?.threadId;
+  const thread=event.threadId, tool=event.toolCallId;
+  if(typeof parentThread!=="string" || event.parentThreadId!==parentThread || typeof thread!=="string" ||
+     !/^[a-zA-Z0-9-]+$/.test(thread) || thread===parentThread || typeof tool!=="string" || !tool.startsWith(parentThread+"/")) return;
+  const key=`${parent.meta.publicHost}/${thread}`;
+  let pending=this.nativeChildRegistrations.get(key);
+  if(!pending) {
+   pending=(async()=>{
+    const bound=parent.meta.native?.children?.[thread];
+    // Keep removed views removed when parent history is replayed.
+    if(bound && !this.sessions.has(bound)) return;
+    let child=bound ? this.sessions.get(bound) : [...this.sessions.values()].find(candidate=>
+     candidate.meta.publicHost===parent.meta.publicHost && (this.agentSessionFiles.get(candidate.meta.sessionId) ?? candidate.meta.native?.threadId)===thread);
+    if(child && child.meta.host!==parent.meta.host) return;
+    let treeParent=parent;
+    if(child?.meta.parentId && child.meta.parentId!==parentId) {
+     const canonical=this.sessions.get(child.meta.parentId);
+     if(!canonical || canonical.meta.host!==parent.meta.host ||
+        (this.agentSessionFiles.get(canonical.meta.sessionId) ?? canonical.meta.native?.threadId)!==parentThread) return;
+     // Two hub views of one native parent link to one child view. Preserve its
+     // canonical tree position, while allowing either parent's activity card.
+     treeParent=canonical;
+    }
+    const agentPath=typeof event.agentPath==="string" ? event.agentPath : thread;
+    const subagent={parentThreadId:parentThread,agentPath,readOnly:true,
+     reason:"Codex manages this subagent through its parent. Send instructions in the parent conversation."};
+    if(!child) child=await this.create({host:parent.meta.host,agent:"codex",parentId,createdBy:"agent",
+     cwd:parent.meta.cwd,title:agentPath.split("/").filter(Boolean).pop() ?? "Codex subagent",titleSource:"parent",
+     threadId:thread,deferStart:true,nativeSubagent:subagent});
+    if(this.sessions.get(parentId)!==parent || parent.state==="archived" || parent.state==="dead") {
+     await this.archive(child.meta.sessionId);return;
+    }
+    const native={...child.meta.native,threadId:thread,subagent,handoffAvailable:false};
+    child.meta.native=native;
+    child.meta.parentId=treeParent.meta.sessionId;child.meta.rootId=treeParent.meta.rootId ?? treeParent.meta.sessionId;child.meta.depth=(treeParent.meta.depth ?? 0)+1;
+    this.updateMeta(child.meta.sessionId,{native,parentId:child.meta.parentId,rootId:child.meta.rootId,depth:child.meta.depth});
+    if(child.state!=="archived" && child.state!=="dead" && !this.opened.has(child.meta.sessionId) && !this.nativeOpening.has(child.meta.sessionId)) {
+     this.status(child,"reconnecting","Connecting to Codex subagent");
+     void this.ensureAttached(child.meta.sessionId,{probeOnly:true}).catch(error=>this.failOpen(child!,error as Error));
+    }
+    this.emitRoster();
+    return child;
+   })();
+   this.nativeChildRegistrations.set(key,pending);
+   void pending.finally(()=>{if(this.nativeChildRegistrations.get(key)===pending)this.nativeChildRegistrations.delete(key);}).catch(()=>{});
+  }
+  const child=await pending;
+  if(!child || this.sessions.get(parentId)!==parent || this.sessions.get(child.meta.sessionId)!==child) return;
+  // A second view of the same parent can join an in-flight registration. Each
+  // view needs the durable binding even though only one created the child.
+  if(parent.meta.native?.children?.[thread]!==child.meta.sessionId) {
+   const native={...parent.meta.native,children:{...parent.meta.native?.children,[thread]:child.meta.sessionId},handoffAvailable:false};
+   parent.meta.native=native;this.updateMeta(parentId,{native});this.emitRoster();
+  }
+  const linkKey=`${parentId}/${tool}`;
+  // Existing activity cards have one child link. A wait/list call may name
+  // several children: keep its first link stable; all children remain in the tree.
+  if(!this.nativeChildLinks.has(linkKey)) {
+   this.nativeChildLinks.set(linkKey,child.meta.sessionId);
+   this.emit(parentId,parent.append({type:"event",sessionId:parentId,event:{type:"native_subagent_link",toolCallId:tool,nativeChildSessionId:child.meta.sessionId}}));
+  }
+  return child;
+ }
+ private recordNativeState(sessionId:string,native:import("./protocol.js").NativeCodexState|undefined):void {
+  if(!native || typeof native!=="object") return;
+  const session=this.mustGet(sessionId);
+  const interrupted=this.metas.get(sessionId)?.nativeInterrupted;
+  const active=(typeof native.turnId==="string" && !!native.turnId) || native.busyUnknown===true;
+  if(interrupted && native.threadId===interrupted.threadId && native.generation!==interrupted.generation && !active && native.lastTurnStatus!=="completed") {
+   native.interrupted=true;native.canContinue=true;
+   native.interruptedTurnId=interrupted.turnId;
+  }
+  const owner=this.nativeOwner(session);
+  // These bindings belong to the hub and survive adapter reports/restarts.
+  if(session.meta.native?.subagent) native.subagent=session.meta.native.subagent;
+  if(session.meta.native?.children) native.children=session.meta.native.children;
+  native.handoffAvailable=!native.subagent && !Object.keys(native.children ?? {}).length && this.config.hosts[session.meta.publicHost ?? ""]?.mcodexHandoff === true;
+  if(owner?.handoff) native.handoff=owner.handoff;
+  if(owner && native.node && native.node!==owner.sourceId) return;
+  const wasBusy=this.isBusy(sessionId);
+  const contextChanged=JSON.stringify(session.meta.native?.contextUsage)!==JSON.stringify(native.contextUsage);
+  session.meta.native=native;
+  // Token updates can arrive during tool work or from a terminal turn, without
+  // a message_end. Refresh the existing composer meter on those updates too.
+  if(contextChanged) this.contextUsage.refresh(sessionId);
+  this.interruptedTurns.delete(sessionId);
+  const patch:Partial<PersistedMeta>={native};
+  if(native.createdHere===true && typeof native.threadId==="string" && !session.meta.history) patch.nativeCreatedThreadId=native.threadId;
+  if(interrupted && (active || native.lastTurnStatus==="completed" || native.interrupted===true)) patch.nativeInterrupted=undefined;
+  if(typeof native.threadId==="string") {this.agentSessionFiles.set(sessionId,native.threadId);patch.agentSessionFile=native.threadId;}
+  if((typeof native.turnId==="string" && native.turnId) || native.busyUnknown===true) this.streaming.add(sessionId);
+  else {this.streaming.delete(sessionId);this.awaitingTurn.delete(sessionId);}
+  // Every adapter report arrives twice (native_state, then its get_state
+  // answer). Repeating one must not cost a meta write and a roster push.
+  const persisted=this.metas.get(sessionId) as Record<string,unknown>|undefined;
+  const unchanged=!!persisted && Object.entries(patch).every(([key,value])=>JSON.stringify(persisted[key])===JSON.stringify(value));
+  if(unchanged && wasBusy===this.isBusy(sessionId)) return;
+  this.updateMeta(sessionId,patch);
+  if(typeof native.threadId==="string" && typeof native.codexHome==="string" && typeof native.node==="string") void this.claimNativeOwner(sessionId).catch(error=>this.log(`[native] ownership: ${(error as Error).message}`));
+  this.emitRoster();
+ }
+ private async nativePrompt(sessionId:string,message:string,opts:PromptOptions):Promise<LoggedMessage> {
+  const session=this.mustGet(sessionId);
+  this.assertNativeWritable(session);
+  if(session.state==="archived" || session.state==="dead") throw new Error("resume this history session before sending a message");
+  if(!this.opened.has(sessionId) || !this.hosts.get(session.meta.host)?.link.connected) {
+   await this.openSession(session); await this.waitUntilOpened(sessionId,180_000);
+  }
+  const nativeHistory=new McodexHistory(this.config,this.config.stateDir);
+  const publicHost=session.meta.publicHost;
+  if(publicHost && nativeHistory.enabled(publicHost)) {
+   const state=await this.rpc(sessionId,{type:"get_state"},60_000);
+   const data=this.requireNativeSuccess(state);
+   if(data.native) this.recordNativeState(sessionId,data.native as import("./protocol.js").NativeCodexState);
+   await this.claimNativeOwner(sessionId);
+   const threadId=this.agentSessionFiles.get(sessionId);
+   if(!threadId) throw new Error("Native thread is not initialized");
+   await nativeHistory.validate(publicHost,threadId);
+  }
+  const requestId=opts.requestId ?? randomUUID();
+  this.assertNativeWritable(session);
+  let response:Record<string,unknown>;
+  let written=false;
+  try {response=await this.rpc(sessionId,{type:"prompt",message,requestId,clientUserMessageId:requestId},60_000,()=>{written=true;});}
+  catch(error) {throw Object.assign(error as Error,{code:written ? "delivery_unconfirmed" : "not_sent"});}
+  const data=this.requireNativeSuccess(response);
+  if(data.nativeAccepted!==true) throw Object.assign(new Error("Native delivery is unconfirmed"),{code:"delivery_unconfirmed"});
+  // Receipt has no user bubble: the daemon's native user item supplies it.
+  const receipt=session.append({type:"event",sessionId,event:{type:"native_receipt",requestId,turnId:data.turnId}});
+  this.emit(sessionId,receipt);
+  this.nameFromFirstPrompt(session,message);
+  this.emitRoster();
+  return receipt;
+ }
+ async nativeReply(sessionId:string,requestId:string|number,result:unknown,generation:string,turnId?:string):Promise<void> {
+  if(!this.isNative(sessionId)) throw new Error("This session has no native requests");
+  const session=this.mustGet(sessionId);
+  this.assertNativeWritable(session);
+  const history=new McodexHistory(this.config,this.config.stateDir);
+  if(session.meta.publicHost && history.enabled(session.meta.publicHost)) {
+   await this.claimNativeOwner(sessionId);
+   await history.validate(session.meta.publicHost,this.agentSessionFiles.get(sessionId)!);
+  }
+  this.requireNativeSuccess(await this.rpc(sessionId,{type:"native_reply",requestId,result,generation,turnId}));
+ }
+ async nativeAction(sessionId:string,action:"guardian_override"|"continue",event?:unknown,requestId?:string):Promise<void> {
+  if(!this.isNative(sessionId)) throw new Error("This session has no native actions");
+  this.assertNativeWritable(this.mustGet(sessionId));
+  if(action==="continue") {await this.nativePrompt(sessionId,"Continue.",{requestId:requestId ?? randomUUID()});return;}
+  this.requireNativeSuccess(await this.rpc(sessionId,{type:"native_action",action,event}));
+ }
+
 	async prompt(sessionId: string, message: string, opts: PromptOptions = {}): Promise<LoggedMessage> {
+        if(this.isNative(sessionId)) return this.nativePrompt(sessionId,message,opts);
+        while (this.mustGet(sessionId).meta.piAccountSwitch || this.accountChanges.has(sessionId)) {
+            if (this.accountChanges.has(sessionId)) await this.accountChanges.get(sessionId);
+            else await new Promise(resolve => setTimeout(resolve, 100));
+        }
 		const session = this.mustGet(sessionId);
+        if (session.meta.piAccountError) throw new Error(session.meta.piAccountError);
 		if (session.state === "archived" || session.state === "dead") {
 			throw new Error("resume this history session before sending a message");
 		}
 		const entry = this.hosts.get(session.meta.host);
 		if (!entry) throw new Error(`unknown host "${session.meta.host}"`);
+		const displacedRecovery = !opts.recoveryId ? this.metas.get(sessionId)?.recovery : undefined;
+		const recoveryCheck = opts.recoveryId ? this.recoveryChecks.get(sessionId) : undefined;
+		if (displacedRecovery) this.clearRecovery(sessionId);
+		if (!opts.recoveryId) this.updateMeta(sessionId, { recoverySuppressed: undefined });
 
 		if (session.meta.task && !session.meta.pendingPrompt && opts.origin !== "wake" && !this.isBusy(sessionId)) {
-			this.setTask(sessionId, { id: randomUUID(), status: "running", summary: undefined, artifacts: undefined, remainingWork: undefined });
+			this.setTask(sessionId, { id: this.taskIdFor(session, opts.origin), status: "running", summary: undefined, artifacts: undefined, remainingWork: undefined });
 		}
 		// The turn is in flight from HERE, not from the send: bringing an
 		// allocation up takes minutes, and anything polling that window would
@@ -1819,6 +2611,7 @@ export class SessionRegistry {
 				await this.openSession(session);
 				await this.waitUntilOpened(sessionId, 180_000);
 			}
+			this.timings.mark(sessionId, "open");
 		} catch (err) {
 			this.awaitingTurn.delete(sessionId);
 			this.emitRoster();
@@ -1838,6 +2631,7 @@ export class SessionRegistry {
 					this.log(`[workflow] ${sessionId.slice(0, 8)} reloaded from saved context`);
 				}
 			}
+			this.timings.mark(sessionId, "workflow");
 			if (!this.streaming.has(sessionId)) {
 				const wanted = this.resolveModel(session);
 				if (wanted) {
@@ -1854,6 +2648,7 @@ export class SessionRegistry {
 					}
 				}
 			}
+			this.timings.mark(sessionId, "model");
 		} catch (err) {
 			this.awaitingTurn.delete(sessionId);
 			this.emitRoster();
@@ -1862,19 +2657,35 @@ export class SessionRegistry {
 		}
 		try {
 			await this.untilPromptable(sessionId);
+			this.timings.mark(sessionId, "hold");
 		} catch (err) {
 			this.awaitingTurn.delete(sessionId);
 			this.emitRoster();
 			this.timings.finish(sessionId, "failed", `hold: ${(err as Error).message}`);
 			throw err;
 		}
-		if (session.meta.task && opts.origin === "wake") this.setTask(sessionId, { status: "running" });
-		this.timings.mark(sessionId, "open");
+		// A wake-up starts a new attempt at the same task. What the last attempt
+		// reported — a failure, a note that it was waiting — is history now, and
+		// the transcript keeps it; left on the task it reads as the current state.
+		if (session.meta.task && opts.origin === "wake") this.setTask(sessionId, { status: "running", summary: undefined, artifacts: undefined, remainingWork: undefined });
 
 		// Pi rejects a bare prompt while it is streaming. Treat a second
 		// prompt as steering — on a phone, the user typing again mid-answer means
 		// "also do this", not "queue for later".
-		const command: Record<string, unknown> = { type: "prompt", message };
+		if (opts.recoveryId) {
+			const recovery = this.metas.get(sessionId)?.recovery;
+			if (this.stopping || recovery?.id !== opts.recoveryId || !this.opened.has(sessionId) ||
+				!recoveryCheck || this.recoveryChecks.get(sessionId) !== recoveryCheck) {
+				throw new Error("automatic continuation was superseded");
+			}
+			// Persist before sending. An ambiguous delivery must never be blindly
+			// retried into the same process after a hub restart.
+			this.updateMeta(sessionId, { recovery: { ...recovery, status: "sending" } });
+		}
+		const context = displacedRecovery
+			? "[Hub recovery context: the previous turn was interrupted. Continue from saved progress, checking files and submitted jobs before repeating uncertain actions. The following is the newer instruction.]\n\n"
+			: "";
+		const command: Record<string, unknown> = { type: "prompt", message: context + message };
 		if (session.state === "running" && this.streaming.has(sessionId)) {
 			command.streamingBehavior = "steer";
 		}
@@ -1904,8 +2715,8 @@ export class SessionRegistry {
 		// said something they did not say.
 		const echo = session.append(
 			opts.origin === "wake"
-				? { type: "event", sessionId, event: { type: "wake_message", text: message } }
-				: { type: "event", sessionId, event: { type: "user_message", text: message } },
+				? { type: "event", sessionId, event: { type: "wake_message", text: message, ...(opts.recoveryId ? { source: "recovery" } : {}) } }
+				: { type: "event", sessionId, event: { type: "user_message", text: message, ...(opts.requestId ? { requestId: opts.requestId } : {}) } },
 		);
 		this.emit(sessionId, echo);
 		// After the send, not before: a prompt that never left should not leave a
@@ -1920,29 +2731,141 @@ export class SessionRegistry {
 	}
 
 	async abort(sessionId: string): Promise<void> {
+        if(this.isNative(sessionId)) {
+            const session=this.mustGet(sessionId);
+            this.assertNativeWritable(session);
+            const turnId=session.meta.native?.turnId;
+            if(typeof turnId!=="string" || !turnId) throw new Error("No active native turn to interrupt");
+            const response=await this.rpc(sessionId,{type:"abort",expectedTurnId:turnId});
+            this.requireNativeSuccess(response);
+            return;
+        }
 		const session = this.mustGet(sessionId);
+		this.clearRecovery(sessionId);
+		this.updateMeta(sessionId, { recoverySuppressed: true });
 		const entry = this.hosts.get(session.meta.host);
 		if (!entry) return;
 		this.timings.finish(sessionId, "aborted");
 		this.sendRpc(entry, sessionId, { type: "abort" });
 	}
 
+    // Removal outlives the remote view. Persist only identity/routing, never
+    // credentials or commands capable of creating another adapter.
+    private nativeDetaches = new Map<string,string>();
+    private nativeDetachPath(id:string):string { return join(this.config.stateDir,"native-detaches",`${id}.json`); }
+    private restoreNativeDetaches():void {
+        const directory=join(this.config.stateDir,"native-detaches");
+        if (!existsSync(directory)) return;
+        for (const file of readdirSync(directory)) {
+            if (!/^[0-9a-f-]+\.json$/.test(file)) continue;
+            const data=JSON.parse(readFileSync(join(directory,file),"utf8"));
+            if (file !== `${data.sessionId}.json` || typeof data.host !== "string") throw new Error("Invalid native detach record");
+            this.nativeDetaches.set(data.sessionId,data.host);
+        }
+    }
+    private queueNativeDetach(id:string,host:string):void {
+        const directory=join(this.config.stateDir,"native-detaches");
+        mkdirSync(directory,{recursive:true,mode:0o700});
+        const path=this.nativeDetachPath(id),temporary=`${path}.${randomUUID()}.tmp`;
+        const fd=openSync(temporary,"wx",0o600);
+        try { writeFileSync(fd,JSON.stringify({sessionId:id,host})); fsyncSync(fd); } finally { closeSync(fd); }
+        renameSync(temporary,path);
+        const parent=openSync(directory,"r");
+        try { fsyncSync(parent); } finally { closeSync(parent); }
+        this.updateMeta(id,{closed:true});
+        this.nativeDetaches.set(id,host);
+        this.flushNativeDetaches(host);
+    }
+    private finishNativeDetach(id:string):void {
+        rmSync(this.nativeDetachPath(id),{force:true});
+        this.nativeDetaches.delete(id);
+    }
+    private flushNativeDetaches(host:string):void {
+        const entry=this.hosts.get(host);
+        if (entry?.config.runner !== "mcodex" || !entry.link.connected || this.nativeMaintenanceHosts.has(host)) return;
+        for (const [id,target] of this.nativeDetaches) if(target===host)
+            entry.link.send({type:"open",sessionId:id,attachOnly:true,cwd:"~",env:{},argv:[]});
+    }
+    private retryNativeDetaches():void {
+        for (const host of new Set(this.nativeDetaches.values())) {
+            const entry=this.hosts.get(host);
+            if (entry?.config.runner !== "mcodex" || this.nativeMaintenanceHosts.has(host)) continue;
+            if (entry.link.connected) this.flushNativeDetaches(host);
+            else void entry.link.ensure(()=>{},{probeOnly:true}).then(()=>this.flushNativeDetaches(host)).catch(error=>this.log(`[native] pending detach: ${(error as Error).message}`));
+        }
+    }
+    private handleNativeDetach(host:string,msg:RunnerMessage):boolean {
+        if (!("sessionId" in msg) || !msg.sessionId || this.nativeDetaches.get(msg.sessionId)!==host) return false;
+        const id=msg.sessionId,entry=this.hosts.get(host),requestId=`native-detach:${id}`;
+        if (msg.type==="opened") {
+            if (msg.replayOnly) this.finishNativeDetach(id);
+            else {
+                entry?.link.send({type:"attach",sessionId:id,since:msg.seq});
+                entry?.link.send({type:"send",sessionId:id,id:requestId,line:JSON.stringify({id:requestId,type:"detach"})});
+            }
+        } else if (msg.type==="line") {
+            try {
+                const response=JSON.parse(msg.line);
+                if(response.type==="response" && response.id===requestId && response.success===true) this.finishNativeDetach(id);
+            } catch { /* Other native output is not a detach acknowledgement. */ }
+        } else if (msg.type==="exited" || msg.type==="closed" ||
+            msg.type==="error" && ["no such session","agent process ended; explicit resume required"].includes(msg.message)) this.finishNativeDetach(id);
+        return true;
+    }
+
 	/** Give a session a durable user-facing name without touching its agent. */
 	rename(sessionId: string, title: string): void {
 		const session = this.mustGet(sessionId);
 		const next = titleFromPrompt(title);
 		if (!next) throw new Error("a session name cannot be empty");
-		if (session.meta.title === next) return;
+		if (session.meta.title === next && session.meta.titleSource === "user") return;
 		session.meta.title = next;
-		this.updateMeta(sessionId, { title: next });
+		session.meta.titleSource = "user";
+		this.updateMeta(sessionId, { title: next, titleSource: "user" });
 		this.emitRoster();
 	}
 
-	async close(sessionId: string): Promise<void> {
+	/** Legacy/explicit names and an accepted suggestion are never replaced automatically. */
+	needsGeneratedTitle(sessionId: string): boolean {
+		const { title, titleSource } = this.mustGet(sessionId).meta;
+		return titleSource === "fallback" || (!title && !titleSource);
+	}
+
+	/** Metadata only: no transcript event, activity timestamp, or agent wake-up. */
+	setGeneratedTitle(sessionId: string, title: string): { title?: string; updated: boolean } {
 		const session = this.mustGet(sessionId);
+		const next = titleFromPrompt(title);
+		if (!next) throw new Error("a session name cannot be empty");
+		if (!this.needsGeneratedTitle(sessionId)) return { title: session.meta.title, updated: false };
+		session.meta.title = next;
+		session.meta.titleSource = "generated";
+		this.updateMeta(sessionId, { title: next, titleSource: "generated" });
+		this.emitRoster();
+		return { title: next, updated: true };
+	}
+
+	async close(sessionId: string): Promise<void> {
+        if(this.isNative(sessionId)) {
+            const host = this.mustGet(sessionId).meta.host;
+            try {
+                await this.archive(sessionId);
+                if (this.metas.get(sessionId)?.nativeDetachPending) this.queueNativeDetach(sessionId,host);
+            }
+            catch(error) {
+                // Removing the remote view must remain possible when its
+                // subscriber is unresponsive. Never close/interrupt native work.
+                this.cancelNativeReopen(sessionId);
+                this.log(`[native] removing view despite failed detach: ${(error as Error).message}`);
+                this.queueNativeDetach(sessionId,host);
+            }
+        }
+        await this.accountChanges.get(sessionId)?.catch(() => {});
+		const session = this.mustGet(sessionId);
+		this.clearRecovery(sessionId);
 		const entry = this.hosts.get(session.meta.host);
-		entry?.link.send({ type: "close", sessionId });
+		if(!this.isNative(sessionId)) entry?.link.send({ type: "close", sessionId });
 		this.opened.delete(sessionId);
+		this.contextUsage.disconnect(sessionId);
 		this.interruptedTurns.delete(sessionId);
 		this.failPendingSends("the session was ended", { sessionId });
 		this.failPendingRpc(sessionId, "the session was ended");
@@ -1952,6 +2875,8 @@ export class SessionRegistry {
 		this.timings.finish(sessionId, "aborted", "the session was ended");
 		this.agentSessionFiles.delete(sessionId);
 		this.observedModels.delete(sessionId);
+		this.modelSnapshots.delete(sessionId);
+		this.nativeStderr.delete(sessionId);
 		this.status(session, "dead", "closed");
 		// Marked before it is deleted, deliberately. If the unlink fails — a
 		// read-only mount, a permission the hub lost — the flag still keeps the
@@ -1963,6 +2888,7 @@ export class SessionRegistry {
 		// keep their own tokens — closing a parent must not orphan work.
 		this.controlTokens.revoke(sessionId);
 		this.sessions.delete(sessionId);
+		this.contextUsage.forget(sessionId);
 		this.metas.delete(sessionId);
 		// Out of the maps first: nothing can append to a log that no longer has
 		// a session behind it, and `appendFileSync` holds no handle to be
@@ -2012,7 +2938,19 @@ export class SessionRegistry {
 
 	/** Stop compute activity but retain a reopenable transcript in History. */
 	async archive(sessionId: string, preserveTask = false): Promise<void> {
+        if(this.isNative(sessionId)) {
+            const session=this.mustGet(sessionId);
+            this.cancelNativeReopen(sessionId);
+            if(this.opened.has(sessionId) && this.hosts.get(session.meta.host)?.link.connected) {
+                this.requireNativeSuccess(await this.rpc(sessionId,{type:"detach"}));
+            }
+            this.status(session,"archived","detached from native thread");
+            this.updateMeta(sessionId,{archived:true,nativeDetachPending:!this.opened.has(sessionId) || !this.hosts.get(session.meta.host)?.link.connected});
+            return;
+        }
+        await this.accountChanges.get(sessionId)?.catch(() => {});
 		const session = this.mustGet(sessionId);
+		this.clearRecovery(sessionId);
 		if (session.state === "archived") return;
 		if (!preserveTask && (session.meta.pendingPrompt || session.meta.task?.status === "running" || session.meta.task?.status === "queued")) {
 			this.clearQueuedPrompt(sessionId);
@@ -2031,13 +2969,15 @@ export class SessionRegistry {
 		}
 		entry?.link.send({ type: "close", sessionId });
 		this.opened.delete(sessionId);
+		this.contextUsage.disconnect(sessionId);
 		this.interruptedTurns.delete(sessionId);
 		this.failPendingSends("the session was archived", { sessionId });
 		this.failPendingRpc(sessionId, "the session was archived");
 		this.streaming.delete(sessionId);
 		this.awaitingTurn.delete(sessionId);
 		this.forgetAgentWork(sessionId);
-		this.timings.finish(sessionId, "aborted", "the session was archived");
+		// An internal workflow reload closes the child while the same prompt is waiting.
+		if (!preserveTask) this.timings.finish(sessionId, "aborted", "the session was archived");
 		this.status(session, "archived", "history only");
 		this.updateMeta(sessionId, { archived: true });
 		this.controlTokens.revoke(sessionId);
@@ -2057,19 +2997,35 @@ export class SessionRegistry {
 			this.controlTokens.revoke(sessionId);
 			controlToken = this.controlTokens.mint(sessionId, session.meta.depth ?? 0).token;
 		}
-		this.updateMeta(sessionId, { archived: false, controlToken });
+		// A detach still owed from an offline archive no longer applies.
+		this.updateMeta(sessionId, { archived: false, controlToken, ...(this.isNative(sessionId) ? { nativeDetachPending: false } : {}) });
+		// Explicitly continuing a saved conversation is activity. Persist it so
+		// the next cleanup (or hub restart) cannot immediately archive it again.
+		this.emit(sessionId, session.append({ type: "event", sessionId, event: { type: "session_resumed" } }));
+		this.openRefusals.delete(session);
 		this.status(session, "starting", `resuming on ${session.meta.host}`);
-		void this.openSession(session).catch((err) => {
-			this.dead(session, (err as Error).message);
-		});
+		void this.openSession(session).catch((err) => this.failOpen(session, err as Error));
+	}
+
+	/**
+	 * A start that failed becomes durable History with its reason, unless the
+	 * user already archived or removed the session while it waited: a removed
+	 * session's log must not be written again, or its deleted file comes back.
+	 */
+	private failOpen(session: SessionLog, err: Error): void {
+		if (this.sessions.get(session.meta.sessionId) !== session || session.state === "archived") {
+			this.log(`[registry] ${session.meta.sessionId.slice(0, 8)} start abandoned: ${err.message}`);
+			return;
+		}
+		this.dead(session, err.message);
 	}
 
 	/** Attach an already-known session, bringing its host back up if needed. */
-	async ensureAttached(sessionId: string): Promise<void> {
+	async ensureAttached(sessionId: string, opts?: { probeOnly?: boolean }): Promise<void> {
 		const session = this.mustGet(sessionId);
 		if (session.state === "archived" || session.state === "dead") return;
 		if (this.opened.has(sessionId)) return;
-		await this.openSession(session);
+		await this.openSession(session, opts);
 	}
 
 	private mustGet(sessionId: string): SessionLog {
@@ -2131,11 +3087,99 @@ export class SessionRegistry {
 	}
 
 	/** An out-of-band line in the transcript, for facts the agent cannot report. */
-	private noticeEvent(sessionId: string, text: string, level: "info" | "warn" | "error"): void {
+	private noticeEvent(sessionId: string, text: string, level: "info" | "warn" | "error", interrupted = false): void {
 		const session = this.sessions.get(sessionId);
 		if (!session) return;
-		const entry = session.append({ type: "event", sessionId, event: { type: "notice", level, text } });
+		const entry = session.append({ type: "event", sessionId, event: { type: "notice", level, text, ...(interrupted ? { interrupted: true } : {}) } });
 		this.emit(sessionId, entry);
+	}
+
+	private stopping = false;
+	private recoveryChecks = new Map<string, object>();
+	private recoveryTimers = new Map<string, NodeJS.Timeout>();
+
+	private rememberRecovery(session: SessionLog): void {
+        if(this.isNative(session.meta.sessionId)) return;
+		const id = session.meta.sessionId;
+		const meta = this.metas.get(id);
+		// Post-turn compaction and idle watches are not unfinished user turns.
+		if (!meta || meta.recovery || meta.recoverySuppressed || !this.streaming.has(id) || this.settling.has(id)) return;
+		this.updateMeta(id, { recovery: {
+			id: randomUUID(), interruptedAt: Date.now(), turnSeq: session.seq,
+			sessionFile: this.agentSessionFiles.get(id),
+			previousJobId: this.hosts.get(session.meta.host)?.link.jobId ?? undefined, status: "pending",
+		} });
+	}
+
+	private clearRecovery(sessionId: string): void {
+		this.recoveryChecks.delete(sessionId);
+		clearTimeout(this.recoveryTimers.get(sessionId));
+		this.recoveryTimers.delete(sessionId);
+		this.interruptedTurns.delete(sessionId);
+		if (this.metas.get(sessionId)?.recovery) this.updateMeta(sessionId, { recovery: undefined });
+	}
+
+	private failRecovery(sessionId: string, recoveryId: string, reason: string): void {
+		const recovery = this.metas.get(sessionId)?.recovery;
+		if (this.stopping || recovery?.id !== recoveryId || recovery.status === "failed") return;
+		this.clearRecovery(sessionId);
+		this.updateMeta(sessionId, { recovery: { ...recovery, status: "failed" } });
+		this.awaitingTurn.delete(sessionId);
+		this.noticeEvent(sessionId, `Automatic continuation failed: ${reason}. Send a message to continue.`, "error");
+		this.log(`[recovery] ${sessionId.slice(0, 8)} ${recoveryId} failed: ${reason}`);
+		this.emitRoster();
+	}
+
+	/** Reconcile replay and current state before deciding to start more work. */
+	private async recoverTurn(sessionId: string, resumed: boolean): Promise<void> {
+		const recovery = this.metas.get(sessionId)?.recovery;
+		if (!recovery || recovery.status === "failed" || this.recoveryChecks.has(sessionId)) return;
+		const check = {};
+		this.recoveryChecks.set(sessionId, check);
+		const current = () => !this.stopping && this.recoveryChecks.get(sessionId) === check &&
+			this.metas.get(sessionId)?.recovery?.id === recovery.id && this.opened.has(sessionId);
+		try {
+			// Sent after attach: the runner replays the backlog before answering.
+			const state = await this.rpc(sessionId, { type: "get_state" });
+			if (!current()) return;
+			const data = state.data as { isStreaming?: boolean; isCompacting?: boolean; sessionFile?: string } | undefined;
+			if (state.success === false || typeof data?.isStreaming !== "boolean") throw new Error("the agent did not report its current state");
+			if (data.isStreaming) {
+				this.clearRecovery(sessionId);
+				this.emitRoster();
+				return; // The existing run survived. Never steer it with a duplicate.
+			}
+			if (resumed && !recovery.replacement) {
+				this.clearRecovery(sessionId);
+				this.emitRoster();
+				return; // The original process finished while disconnected.
+			}
+			if (resumed && recovery.status === "sending") {
+				throw new Error("the previous continuation was sent but its start could not be confirmed");
+			}
+			const saved = recovery.sessionFile;
+			if (!saved || data.sessionFile !== saved) throw new Error("the saved conversation could not be verified");
+			await this.untilPromptable(sessionId);
+			if (!current()) return;
+			if (this.streaming.has(sessionId)) {
+				this.clearRecovery(sessionId);
+				this.emitRoster();
+				return; // Compaction may have drained a queued turn itself.
+			}
+			await this.prompt(sessionId,
+				`[automated recovery from the hub, not the user; recovery ${recovery.id}]\n` +
+				"Your previous turn was interrupted when the agent process was replaced. Continue the outstanding request from the saved conversation. " +
+				"Check existing files, running processes and submitted jobs before repeating actions whose results are uncertain. " +
+				"If the task already finished, report the outcome rather than doing it again.",
+				{ origin: "wake", recoveryId: recovery.id });
+			if (!current()) return; // agent_start may already have confirmed it.
+			const timer = setTimeout(() => this.failRecovery(sessionId, recovery.id,
+				"the replacement agent did not start the continuation within 30 seconds"), 30_000);
+			timer.unref();
+			this.recoveryTimers.set(sessionId, timer);
+		} catch (err) {
+			if (current()) this.failRecovery(sessionId, recovery.id, (err as Error).message);
+		}
 	}
 
 	/**
@@ -2151,6 +3195,7 @@ export class SessionRegistry {
 		sessionId: string,
 		command: Record<string, unknown>,
 		timeoutMs = HUB_RPC_TIMEOUT_MS,
+        onWritten?:()=>void,
 	): Promise<Record<string, unknown>> {
 		const session = this.mustGet(sessionId);
 		const entry = this.hosts.get(session.meta.host);
@@ -2170,6 +3215,7 @@ export class SessionRegistry {
 				this.sendRpc(entry, sessionId, extensionCommand
 					? { type: "prompt", id, message: `/${String(extensionCommand)} ${JSON.stringify({ ...parameters, id })}` }
 					: { ...command, id });
+                onWritten?.();
 			} catch (err) {
 				clearTimeout(timer);
 				this.pendingRpc.delete(id);
@@ -2202,21 +3248,44 @@ export class SessionRegistry {
 		}
 	}
 
-	private waitUntilOpened(sessionId: string, timeoutMs: number): Promise<void> {
-		if (this.opened.has(sessionId)) return Promise.resolve();
-		return new Promise((resolve, reject) => {
-			const started = Date.now();
-			const timer = setInterval(() => {
-				if (this.opened.has(sessionId)) {
-					clearInterval(timer);
-					resolve();
-				} else if (Date.now() - started > timeoutMs) {
-					clearInterval(timer);
-					reject(new Error("the agent did not start in time"));
-				}
-			}, 250);
-			timer.unref?.();
+	private finishOpenWaiters(sessionId: string, reason?: string): void {
+		const waiters = this.openWaiters.get(sessionId);
+		if (!waiters) return;
+		for (const finish of waiters) finish(reason);
+	}
+
+	private refuseOpen(session: SessionLog, reason: string): void {
+		this.nativeOpening.delete(session.meta.sessionId);
+		this.openRefusals.set(session, reason);
+		this.finishOpenWaiters(session.meta.sessionId, reason);
+	}
+
+	private async waitUntilOpened(sessionId: string, timeoutMs: number): Promise<void> {
+		if (this.stopping) throw new Error("the hub is shutting down");
+		const session = this.mustGet(sessionId);
+		// Archived native adapters may be opened solely to deliver a deferred detach.
+		if (session.state === "archived" || session.state === "dead") throw new Error(session.detail || `the session is ${session.state}`);
+		if (this.opened.has(sessionId)) return;
+		const refused = this.openRefusals.get(session);
+		if (refused) throw new Error(refused);
+		await new Promise<void>((resolve, reject) => {
+			const waiters = this.openWaiters.get(sessionId) ?? new Set<(reason?: string) => void>();
+			const finish = (reason?: string) => {
+				clearTimeout(timer);
+				waiters.delete(finish);
+				if (!waiters.size) this.openWaiters.delete(sessionId);
+				if (reason !== undefined) reject(new Error(reason));
+				else resolve();
+			};
+			const timer = setTimeout(() => finish("the agent did not start in time"), timeoutMs);
+			timer.unref();
+			waiters.add(finish);
+			this.openWaiters.set(sessionId, waiters);
 		});
+		// A close can follow an opened frame in the same socket read.
+		if (this.stopping || !this.opened.has(sessionId) || this.metas.get(sessionId)?.archived) {
+			throw new Error(this.openRefusals.get(session) || "the session ended while the agent was starting");
+		}
 	}
 
 	// ── runner message routing ────────────────────────────────────────────────
@@ -2236,6 +3305,13 @@ export class SessionRegistry {
 	 * which is how an agent that never sends `agent_settled` is released.
 	 */
 	private settling = new Set<string>();
+	/**
+	 * Sessions whose task was failed by a provider error the agent may still
+	 * retry. `auto_retry_start` takes that failure back: on 2026-10-11 a stream
+	 * that broke with "terminated" was retried successfully two minutes later,
+	 * and the task stayed failed — summary "terminated" — through every later turn.
+	 */
+	private retryableFailures = new Set<string>();
 	/** Prompts held by `untilPromptable`, woken whenever their agent's state may have changed. */
 	private promptWaiters = new Map<string, Set<() => void>>();
 	/** Sends awaiting the runner's `sent` ack, keyed by correlation id. */
@@ -2248,6 +3324,8 @@ export class SessionRegistry {
 	private runnerProtocol = new Map<string, number>();
 
 	private onRunnerMessage(hostName: string, msg: RunnerMessage): void {
+        if (this.handleNativeDetach(hostName,msg)) return;
+		if (msg.type === "opened" || msg.type === "exited" || msg.type === "closed") this.nativeOpening.delete(msg.sessionId);
 		switch (msg.type) {
 			case "hello":
 				this.runnerProtocol.set(hostName, msg.protocol);
@@ -2267,19 +3345,46 @@ export class SessionRegistry {
 			case "opened": {
 				const session = this.sessions.get(msg.sessionId);
 				if (!session) return;
-				if (session.state === "archived") {
-					this.hosts.get(hostName)?.link.send({ type: "close", sessionId: msg.sessionId });
+				if (session.state === "archived" || session.state === "dead") {
+					if(!this.isNative(msg.sessionId)) this.hosts.get(hostName)?.link.send({ type: "close", sessionId: msg.sessionId });
+                    else if(this.metas.get(msg.sessionId)?.nativeDetachPending) {
+                        if (msg.replayOnly) { this.updateMeta(msg.sessionId,{nativeDetachPending:false}); return; }
+                        this.opened.add(msg.sessionId);
+                        this.hosts.get(hostName)?.link.send({type:"attach",sessionId:msg.sessionId,since:msg.seq});
+                        void this.rpc(msg.sessionId,{type:"detach"}).then(response=>{
+                            this.requireNativeSuccess(response);this.updateMeta(msg.sessionId,{nativeDetachPending:false});
+                        }).catch(error=>this.log(`[native] deferred detach: ${(error as Error).message}`));
+                    }
 					return;
 				}
 				this.opened.add(msg.sessionId);
-				if (!msg.resumed) this.interruptedTurns.delete(msg.sessionId);
-				this.status(session, "running", msg.resumed ? "resumed" : "agent started");
+				this.openRefusals.delete(session);
+				this.finishOpenWaiters(msg.sessionId);
+                if(this.isNative(msg.sessionId)) {
+                    this.nativeStderr.delete(msg.sessionId);
+                    const reopen=this.nativeReopens.get(msg.sessionId);
+                    if(reopen) reopen.openedAt=Date.now();
+                    // `open` returned an existing adapter. An archive may have
+                    // left it detached, which would stop it once its turn idles.
+                    if(msg.resumed) this.hosts.get(hostName)?.link.send({type:"send",sessionId:msg.sessionId,line:JSON.stringify({id:NATIVE_REATTACH_ID,type:"reattach"})});
+                }
+				this.contextUsage.connect(msg.sessionId, agentDef(this.hosts.get(hostName), session.meta.agent)?.history !== "codex", this.observedModels.get(msg.sessionId));
+				const recovery = this.metas.get(msg.sessionId)?.recovery;
+				if (!msg.resumed && recovery && recovery.status !== "failed") {
+					this.updateMeta(msg.sessionId, { recovery: { ...recovery, replacement: true, announced: true } });
+					if (!recovery.announced) {
+						this.noticeEvent(msg.sessionId, "Agent interrupted — its process was replaced. Restoring the conversation and checking unfinished work…", "warn", true);
+					}
+					this.log(`[recovery] ${msg.sessionId.slice(0, 8)} ${recovery.id} replacement ready; allocation ${recovery.previousJobId ?? "unknown"} → ${this.hosts.get(hostName)?.link.jobId ?? "unknown"}`);
+				} else if (!recovery) this.interruptedTurns.delete(msg.sessionId);
 				const next = runnerCursorOnOpen(
 					{ runnerSeq: session.runnerSeq, known: session.runnerSeqKnown },
 					{ resumed: msg.resumed, childSeq: msg.seq },
 				);
 				session.runnerSeq = next.runnerSeq;
 				session.runnerSeqKnown = true;
+				// Persist a replacement/adopted cursor even before its first output.
+				this.status(session, "running", msg.resumed ? "resumed" : "agent started", next.adopted || !msg.resumed ? next.runnerSeq : undefined);
 				if (next.adopted) {
 					this.log(`[registry] ${msg.sessionId.slice(0, 8)} has no runner cursor; adopting the child's position ${msg.seq}`);
 				}
@@ -2293,6 +3398,7 @@ export class SessionRegistry {
 					type: "send", sessionId: msg.sessionId,
 					line: JSON.stringify({ id: STATE_PROBE_ID, type: "get_state" }),
 				});
+				if(!this.isNative(msg.sessionId)) void this.recoverTurn(msg.sessionId, msg.resumed);
 				return;
 			}
 
@@ -2316,16 +3422,46 @@ export class SessionRegistry {
 
 			case "stderr":
 				this.log(`[${hostName}/${msg.sessionId.slice(0, 8)}] ${msg.text}`);
+				// The adapter's last stderr line is its reason for exiting; nothing
+				// else carries a startup refusal back to the phone.
+				if (this.isNative(msg.sessionId) && msg.text.trim()) this.nativeStderr.set(msg.sessionId, msg.text.trim().slice(0, 500));
 				return;
 
 			case "exited": {
 				if (this.noteClosed(msg.sessionId, "exited")) return;
 				const session = this.sessions.get(msg.sessionId);
+				if (session && this.renewing.has(hostName) && (msg.code === 143 || msg.code === -15)) {
+					// The old runner can report SIGTERM before its socket closes.
+					// Preserve the turn for the replacement instead of archiving it.
+					this.rememberRecovery(session);
+					this.invalidateHostSessions(hostName);
+					this.status(session, "reconnecting", "switching to the replacement allocation");
+					return;
+				}
+                if(session && this.isNative(msg.sessionId)) {
+                    const wasBusy=this.isBusy(msg.sessionId);
+                    // A daemon turn outlives its subscriber; this keeps it busy
+                    // until the reopened adapter reports what really happened.
+                    this.rememberNativeInterruption(session);
+                    this.opened.delete(msg.sessionId);
+                    this.contextUsage.disconnect(msg.sessionId);
+                    this.streaming.delete(msg.sessionId);
+                    this.awaitingTurn.delete(msg.sessionId);
+                    this.forgetAgentWork(msg.sessionId);
+                    const stderr=this.nativeStderr.get(msg.sessionId);
+                    const reason=`Codex connection ended (code ${msg.code})${stderr ? `: ${stderr}` : ""}`;
+                    this.failPendingSends(reason,{sessionId:msg.sessionId});
+                    this.failPendingRpc(msg.sessionId,reason);
+                    if(session.state!=="archived" && session.state!=="dead") this.reopenNative(session,hostName,reason);
+                    if(wasBusy!==this.isBusy(msg.sessionId)) this.emitRoster();
+                    return;
+                }
 				const ended = allocationEnded(
 					{ code: msg.code, busy: this.isBusy(msg.sessionId) },
 					{ releasing: this.releasing.get(hostName), expiresAt: this.hosts.get(hostName)?.link.expiresAt ?? null },
 				);
 				this.opened.delete(msg.sessionId);
+				this.contextUsage.disconnect(msg.sessionId);
 				this.streaming.delete(msg.sessionId);
 				this.awaitingTurn.delete(msg.sessionId);
 				this.forgetAgentWork(msg.sessionId);
@@ -2344,9 +3480,12 @@ export class SessionRegistry {
 				return;
 			}
 
-			case "closed":
+			case "closed": {
 				if (this.noteClosed(msg.sessionId, "closed")) return;
+				const session = this.sessions.get(msg.sessionId);
+				if (session) this.refuseOpen(session, "the agent was closed");
 				this.opened.delete(msg.sessionId);
+				this.contextUsage.disconnect(msg.sessionId);
 				this.interruptedTurns.delete(msg.sessionId);
 				this.streaming.delete(msg.sessionId);
 				this.awaitingTurn.delete(msg.sessionId);
@@ -2355,6 +3494,7 @@ export class SessionRegistry {
 				this.failPendingSends("the agent was closed", { sessionId: msg.sessionId });
 				this.failPendingRpc(msg.sessionId, "the agent was closed");
 				return;
+			}
 
 			case "shutting_down": {
 				this.log(`[${hostName}] runner shutting down: ${msg.reason}`);
@@ -2375,6 +3515,10 @@ export class SessionRegistry {
 			case "error": {
 				const session = msg.sessionId ? this.sessions.get(msg.sessionId) : undefined;
 				this.log(`[${hostName}] runner error: ${msg.message}`);
+                if (session?.state === "archived" && this.metas.get(session.meta.sessionId)?.nativeDetachPending &&
+                    ["no such session","agent process ended; explicit resume required"].includes(msg.message)) {
+                    this.updateMeta(session.meta.sessionId,{nativeDetachPending:false}); return;
+                }
 				if (msg.sessionId && msg.message === "no such session" && this.closing.has(msg.sessionId)) {
 					this.noteClosed(msg.sessionId, "closed"); this.noteClosed(msg.sessionId, "exited"); return;
 				}
@@ -2398,7 +3542,10 @@ export class SessionRegistry {
 					// lost. `transient` ones are races the hub loses harmlessly and are
 					// deliberately not among them.
 					if (!msg.transient) {
-						this.noticeEvent(session.meta.sessionId, msg.message, "error");
+						if (!msg.id && !this.opened.has(session.meta.sessionId)) this.refuseOpen(session, msg.message);
+						const recovery = this.metas.get(session.meta.sessionId)?.recovery;
+						if (recovery) this.failRecovery(session.meta.sessionId, recovery.id, msg.message);
+						else this.noticeEvent(session.meta.sessionId, msg.message, "error");
 						// Nor is a lost race a reason to say "reconnecting": that fires on
 						// an ordinary first prompt and puts a scary banner over a session
 						// that is starting exactly as it should.
@@ -2439,21 +3586,34 @@ export class SessionRegistry {
 			return;
 		}
 
-		const probe = event as { id?: string; type?: string; data?: { sessionFile?: string; model?: unknown; isStreaming?: boolean; isCompacting?: boolean } };
+        if(session.isDuplicateNative(event)) return;
+        const discovery=event as Record<string,unknown>;
+        if(this.isNative(sessionId) && discovery.type==="native_subagent") {
+         void this.registerNativeSubagent(sessionId,discovery).catch(error=>this.log(`[native] subagent discovery: ${(error as Error).message}`));
+         return;
+        }
+        if(typeof discovery.toolCallId==="string") {
+         const child=this.nativeChildLinks.get(`${sessionId}/${discovery.toolCallId}`);
+         if(child) discovery.nativeChildSessionId=child;
+        }
+        const nativeEvent=event as {type?:string;native?:import("./protocol.js").NativeCodexState;data?:{native?:import("./protocol.js").NativeCodexState}};
+        if(this.isNative(sessionId) && nativeEvent.type==="native_state") this.recordNativeState(sessionId,nativeEvent.native ?? nativeEvent.data?.native ?? nativeEvent.data as import("./protocol.js").NativeCodexState);
+		const probe = event as { id?: string; type?: string; data?: { native?: import("./protocol.js").NativeCodexState; sessionFile?: string; model?: unknown; isStreaming?: boolean; isCompacting?: boolean } };
 		if (probe.type === "response" && typeof probe.id === "string" && probe.id.startsWith(HUB_RPC_PREFIX)) {
 			// Any `get_state` answer teaches us where the conversation is being
 			// persisted, whoever asked for it — the model picker asks too, and
 			// the startup probe is simply the one nobody is awaiting.
+			if(probe.data?.native && this.isNative(sessionId)) this.recordNativeState(sessionId,probe.data.native);
 			const patch: Partial<PersistedMeta> = {};
 			const wasBusy = this.isBusy(sessionId);
 			if (probe.data?.isStreaming === true) this.streaming.add(sessionId);
 			else if (probe.data?.isStreaming === false) this.streaming.delete(sessionId);
-			if (typeof probe.data?.isStreaming === "boolean") this.interruptedTurns.delete(sessionId);
+			if (typeof probe.data?.isStreaming === "boolean" && !this.metas.get(sessionId)?.recovery) this.interruptedTurns.delete(sessionId);
 			// No run means the post-turn work is over. A compaction is tracked on its
 			// own, including one already running when the hub (re)attached.
 			if (probe.data?.isStreaming === false) this.settling.delete(sessionId);
-			if (probe.data?.isCompacting === true) this.compacting.add(sessionId);
-			else if (probe.data?.isCompacting === false) this.compacting.delete(sessionId);
+			if (probe.data?.isCompacting === true) { this.compacting.add(sessionId); this.contextUsage.compaction(sessionId, true); }
+			else if (probe.data?.isCompacting === false) { this.compacting.delete(sessionId); this.contextUsage.compaction(sessionId, false); }
 			if (wasBusy !== this.isBusy(sessionId)) this.emitRoster();
 			this.wakePromptWaiters(sessionId);
 			const file = probe.data?.sessionFile;
@@ -2470,6 +3630,7 @@ export class SessionRegistry {
 			const observed = toModelOption(probe.data?.model);
 			if (observed && this.observedModels.get(sessionId) !== observed.id) {
 				this.observedModels.set(sessionId, observed.id);
+				this.contextUsage.model(sessionId, observed.id);
 				patch.observedModel = observed.id;
 			}
 			if (Object.keys(patch).length) {
@@ -2484,8 +3645,16 @@ export class SessionRegistry {
 		}
 
 		const type = probe.type;
+		if (type === "message_end") this.contextUsage.assistant(sessionId, (event as { message?: unknown }).message);
+		if (["message_end", "tool_execution_end", "agent_end", "turn_end", "agent_settled"].includes(type ?? "")) this.contextUsage.refresh(sessionId);
 		const wasBusy = this.isBusy(sessionId);
 		if (type === "agent_start") {
+			const recovery = this.metas.get(sessionId)?.recovery;
+			if (recovery?.status === "sending") {
+				this.clearRecovery(sessionId);
+				this.noticeEvent(sessionId, "Work resumed — the agent started continuing the interrupted request.", "info");
+				this.log(`[recovery] ${sessionId.slice(0, 8)} ${recovery.id} continuation started`);
+			}
 			this.interruptedTurns.delete(sessionId);
 			this.settling.delete(sessionId);
 			this.streaming.add(sessionId);
@@ -2496,6 +3665,7 @@ export class SessionRegistry {
 		// as prose does. `mark` keeps the first, so the rest cost nothing.
 		if (type !== undefined && VISIBLE_EVENTS.has(type)) this.timings.mark(sessionId, "first");
 		if (type === "agent_end") {
+			this.clearRecovery(sessionId);
 			this.interruptedTurns.delete(sessionId);
 			this.streaming.delete(sessionId);
 			this.awaitingTurn.delete(sessionId);
@@ -2503,20 +3673,44 @@ export class SessionRegistry {
 			this.timings.mark(sessionId, "tail");
 			this.timings.finish(sessionId, "done");
 		}
-		if (type === "compaction_start") this.compacting.add(sessionId);
-		if (type === "compaction_end") this.compacting.delete(sessionId);
+		if (type === "compaction_start") { this.compacting.add(sessionId); this.contextUsage.compaction(sessionId, true); }
+		if (type === "compaction_end") { this.compacting.delete(sessionId); this.contextUsage.compaction(sessionId, false); }
 		if (type === "agent_settled") {
 			this.settling.delete(sessionId);
 			this.streaming.delete(sessionId);
 		}
 
-		const entry = session.append({ type: "event", sessionId, rseq: runnerSeq, event });
+		// Backlog replay can overlap live runner output. Persist the cursor
+		// reached by this child even when this particular line arrived late.
+		const entry = session.append({ type: "event", sessionId, rseq: session.runnerSeq, event }, line);
 		if (type === "message_end") {
 			const message = (event as { message?: { stopReason?: string; errorMessage?: string } }).message;
-			if (session.meta.task && message?.stopReason === "error") this.setTask(sessionId, { status: "failed", summary: message.errorMessage ?? "Agent turn failed" });
+			if (session.meta.task && message?.stopReason === "error") {
+				this.setTask(sessionId, { status: "failed", summary: message.errorMessage ?? "Agent turn failed" });
+				this.retryableFailures.add(sessionId);
+			}
+		}
+		// The agent is retrying the request that failed, so that error was not the
+		// outcome. Pi 0.85 retries after `agent_end`, by which time the failure is
+		// recorded — it has to be taken back, not merely not made.
+		if (type === "auto_retry_start" && this.retryableFailures.delete(sessionId) && session.meta.task?.status === "failed") {
+			this.setTask(sessionId, { status: "running", summary: undefined });
+		}
+		// Cancelling during backoff ends the retry without another agent_end.
+		// Record its terminal outcome, but let settlement confirm the agent is idle.
+		const retryEnd = event as { success?: boolean; finalError?: string };
+		const retryFailed = type === "auto_retry_end" && retryEnd.success === false;
+		if (type === "auto_retry_end") this.retryableFailures.delete(sessionId);
+		if (retryFailed && session.meta.task && ["running", "failed"].includes(session.meta.task.status)) {
+			const summary = retryEnd.finalError || "Agent retry failed";
+			this.setTask(sessionId, {
+				status: /^retry cancel(?:l)?ed$/i.test(summary) ? "cancelled" : "failed",
+				summary, remainingWork: undefined, artifacts: undefined, turnEnded: true,
+			});
+			this.updateMeta(sessionId, { completedSeq: entry.seq });
 		}
 		if (type === "agent_end" && session.meta.task?.status === "running") {
-			this.setTask(sessionId, { status: "partial", remainingWork: "The agent ended its turn without recording a task outcome. Inspect its answer before treating this task as complete." });
+			this.endTurnWithoutOutcome(sessionId, "The agent ended its turn without recording a task outcome. Inspect its answer before treating this task as complete.");
 		}
 		if (type === "agent_end") {
 			if (session.meta.task) this.setTask(sessionId, { turnEnded: true });
@@ -2530,7 +3724,7 @@ export class SessionRegistry {
 		// restart. Compare the real sets so that case reaches every Recents list too.
 		if (type === "agent_end" || wasBusy !== this.isBusy(sessionId)) this.emitRoster();
 		this.emit(sessionId, entry);
-		if (type === "agent_end") void this.confirmSettled(sessionId);
+		if (type === "agent_end" || retryFailed) void this.confirmSettled(sessionId);
 		this.wakePromptWaiters(sessionId);
 	}
 
@@ -2548,6 +3742,15 @@ export class SessionRegistry {
 			return;
 		}
 		this.invalidateHostSessions(hostName);
+		if (this.renewing.has(hostName) || /replacement allocation/.test(detail)) {
+			for (const session of this.sessions.values()) {
+				if (session.meta.host !== hostName) continue;
+				const recovery = this.metas.get(session.meta.sessionId)?.recovery;
+				if (!recovery || recovery.announced || recovery.status === "failed") continue;
+				this.updateMeta(session.meta.sessionId, { recovery: { ...recovery, announced: true } });
+				this.noticeEvent(session.meta.sessionId, "Agent interrupted — its compute allocation is being replaced. Restoring the session…", "warn", true);
+			}
+		}
 		// A fresh connection re-announces its version; until then, assume nothing.
 		this.runnerProtocol.delete(hostName);
 		this.failPendingSends(`the link to ${hostName} went down before the agent confirmed delivery`, { host: hostName });
@@ -2562,8 +3765,15 @@ export class SessionRegistry {
 		for (const session of this.sessions.values()) {
 			if (session.meta.host !== hostName) continue;
 			const id = session.meta.sessionId;
+            this.rememberNativeInterruption(session);
+			if (session.state !== "dead" && session.state !== "archived") this.rememberRecovery(session);
+			this.recoveryChecks.delete(id);
+			clearTimeout(this.recoveryTimers.get(id));
+			this.recoveryTimers.delete(id);
 			if (session.state !== "dead" && session.state !== "archived" && this.isBusy(id)) this.interruptedTurns.add(id);
 			this.opened.delete(id);
+			this.nativeOpening.delete(id);
+			this.contextUsage.disconnect(id);
 			this.streaming.delete(id);
 			this.awaitingTurn.delete(id);
 			this.forgetAgentWork(id);
@@ -2607,6 +3817,18 @@ export class SessionRegistry {
 	private allocationWanted(hostName: string): boolean {
 		const entry = this.hosts.get(hostName);
 		if (!entry) return false;
+        if(this.nativeMaintenanceHosts.has(hostName)) return false;
+        if(entry.config.runner==="mcodex") {
+            const live=this.liveNativeSessions(hostName).filter(session=>!this.nativeOwner(session)?.handoff);
+            if(live.some(session=>!session.meta.native?.subagent && this.isBusy(session.meta.sessionId))) return true;
+            // Idle sessions still want their subscription back while the
+            // allocation that served them lives: a turn started in the terminal
+            // can ask for approval at any moment. That reconnect only probes
+            // (see RunnerLink.reconnectLoop), so it can never submit a job.
+            const expiresAt=entry.link.expiresAt;
+            return live.length>0 && entry.runner instanceof McodexRunner && !entry.runner.allocationEnded
+                && entry.link.allocationState!=="released" && expiresAt!==null && expiresAt>Date.now();
+        }
 		if (entry.config.runner !== "slurm") return true;
 		return allocationInUse(this.hostActivity(hostName), this.config.supervision.idleGraceMinutes * 60_000);
 	}
@@ -2621,8 +3843,10 @@ export class SessionRegistry {
 	private startSupervisor(): void {
 		const period = 60_000;
 		this.supervisor = setInterval(() => {
+            this.retryNativeDetaches();
 			const renewMs = this.config.supervision.renewBeforeMinutes * 60_000;
 			for (const [name, entry] of this.hosts) {
+                if(entry.config.runner === "mcodex") continue;
 				const expiresAt = entry.link.expiresAt;
 				if (!expiresAt || !entry.link.connected) continue;
 				const remaining = expiresAt - Date.now();
@@ -2675,6 +3899,8 @@ export class SessionRegistry {
 		// still usable while the replacement is built. Saying otherwise would put
 		// a scary banner on the phone during a handover that is working fine.
 		for (const session of affected) {
+			// Record before releasing the old allocation, while its turn is known.
+			this.rememberRecovery(session);
 			this.status(session, "running", "preparing a fresh allocation");
 		}
 
@@ -2718,7 +3944,10 @@ export class SessionRegistry {
 		const capped = Math.max(1, Math.min(20, Math.floor(limit)));
 		const args = ["--list", "--limit", String(capped), "--max-threads", "20"];
 		if (cursor) args.push("--cursor", cursor);
-		const body = await this.runCodexTool(hostName, args, agent);
+		const nativeHistory = new McodexHistory(this.config, this.config.stateDir);
+		const body: Record<string, unknown> = nativeHistory.enabled(hostName) && (!agent || agent === "codex")
+			? await nativeHistory.list(hostName, capped, cursor)
+			: await this.runCodexTool(hostName, args, agent);
 		const threads = ((body.threads as CodexThread[]) ?? []).map((thread) => ({
 			...thread,
 			host: hostName,
@@ -2743,11 +3972,12 @@ export class SessionRegistry {
 		before?: number,
 		through?: number,
 		agent?: AgentName,
+        source?:string,
 	): Promise<{ entries: ProjectedEntry[]; through: number; olderCursor?: number; hasOlder: boolean }> {
 		const args = ["--read", threadId, "--tail", "--limit", "50", "--bytes", "32768"];
 		if (before !== undefined) args.push("--before", String(Math.max(0, Math.floor(before))));
 		if (through !== undefined) args.push("--through", String(Math.max(0, Math.floor(through))));
-		const body = await this.runCodexTool(hostName, args, agent);
+		const body = await this.runCodexTool(hostName, args, agent, source);
 		return {
 			entries: (body.entries as ProjectedEntry[]) ?? [],
 			through: Number(body.through ?? through ?? 0),
@@ -2763,6 +3993,7 @@ export class SessionRegistry {
 		from: number,
 		through: number,
 		agent?: AgentName,
+        source?:string,
 	): Promise<ProjectedEntry[]> {
 		const body = await this.runCodexTool(hostName, [
 			"--steps",
@@ -2775,15 +4006,26 @@ export class SessionRegistry {
 			"1000",
 			"--bytes",
 			String(256 * 1024),
-		], agent);
+		], agent, source);
 		return (body.entries as ProjectedEntry[]) ?? [];
 	}
 
 	/** Validate and bind history without sending a model prompt. */
-	async adoptCodex(hostName: string, threadId: string, agent?: AgentName): Promise<{ session: SessionLog; existing: boolean }> {
+	async adoptCodex(hostName: string, threadId: string, agent?: AgentName, source?:string): Promise<{ session: SessionLog; existing: boolean }> {
 		const already = this.activeCodexSession(hostName, threadId, agent);
 		if (already) return { session: already, existing: true };
 
+        const nativeHistory=new McodexHistory(this.config,this.config.stateDir);
+        if(nativeHistory.enabled(hostName) && (!agent || agent==="codex")) {
+            const owned=await this.nativeThreadOwner(hostName,threadId,source);
+            const hidden=`${hostName}@${owned.node}`;
+            const existing=this.activeCodexSession(hostName,threadId,"codex");
+            if(existing) return {session:existing,existing:true};
+            const session=await this.create({host:hidden,cwd:owned.thread.cwd || undefined,title:owned.thread.name || undefined,
+                createdBy:"phone",agent:"codex",threadId,
+                history:{kind:"codex",agent:"codex",threadId,through:0}});
+            return {session,existing:false};
+        }
 		const body = await this.runCodexTool(hostName, ["--inspect", threadId], agent);
 		const thread = body.thread as CodexThread | undefined;
 		if (!thread?.threadId || thread.threadId !== threadId) throw new Error(`codex history returned the wrong thread`);
@@ -2808,10 +4050,16 @@ export class SessionRegistry {
 		return { session, existing: false };
 	}
 
+	/** The node a native thread must run on: its pin, or a newly claimed one. */
+	private nativeThreadOwner(hostName: string, threadId: string, source?: string) {
+		return new McodexHistory(this.config, this.config.stateDir).chooseOwner(hostName, threadId,
+			(nodes) => chooseMcodexNode({ ...this.hosts.get(hostName)!.config, mcodexNodes: nodes }), source);
+	}
+
 	private activeCodexSession(hostName: string, threadId: string, agent?: AgentName): SessionLog | undefined {
 		for (const session of this.sessions.values()) {
 			if (session.state === "archived" || session.state === "dead") continue;
-			if (session.meta.host !== hostName) continue;
+			if (session.meta.host !== hostName && session.meta.publicHost !== hostName) continue;
 			if (session.meta.agent !== historyAgent(this.hosts.get(hostName), agent)?.name) continue;
 			if (this.agentSessionFiles.get(session.meta.sessionId) === threadId) return session;
 		}
@@ -2858,7 +4106,10 @@ export class SessionRegistry {
 		};
 	}
 
-	private async runCodexTool(hostName: string, args: string[], agent?: AgentName): Promise<Record<string, unknown>> {
+	private async runCodexTool(hostName: string, args: string[], agent?: AgentName, source?:string): Promise<Record<string, unknown>> {
+        const publicHost=this.hosts.get(hostName)?.config.publicHost ?? hostName;
+        const nativeHistory=new McodexHistory(this.config,this.config.stateDir);
+        if(nativeHistory.enabled(publicHost) && (!agent || agent==="codex")) return nativeHistory.run(publicHost,args,source);
 		const entry = this.hosts.get(hostName);
 		if (!entry) throw new Error(`unknown host "${hostName}"`);
 		if (entry.config.runner === "local") {
@@ -2886,6 +4137,13 @@ export class SessionRegistry {
 	}
 
 	async shutdown(): Promise<void> {
+		this.contextUsage.dispose();
+        clearInterval(this.accountTimer);
+		this.stopping = true;
+		for (const id of this.openWaiters.keys()) this.finishOpenWaiters(id, "the hub is shutting down");
+		for (const session of this.sessions.values()) this.rememberRecovery(session);
+		for (const timer of this.recoveryTimers.values()) clearTimeout(timer);
+		this.recoveryTimers.clear();
 		clearInterval(this.supervisor);
 		// Close links but leave allocations and children running: a hub restart
 		// must not destroy work in progress.

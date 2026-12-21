@@ -94,6 +94,13 @@ const registry = {
     (s) => s.meta.parentId === id && s.state !== "archived" && s.state !== "dead",
   ),
   agentCreated: () => [],
+  // session_start reads the host's model menu: one model, with reasoning levels.
+  modelMenu: (host) => ({ host, defaultEffort: "high", models: [{ id: "openai-codex/gpt-5.6-sol", efforts: ["low", "medium", "high"] }] }),
+  // As in the real registry: busy or waiting children, or a watch the control plane counts.
+  setDependencyProbe(probe) { this.dependencyProbe = probe; },
+  hasPendingDependencies(id) {
+    return this.children(id).some((s) => s.meta.pendingPrompt || s.meta.task?.status === "waiting") || (this.dependencyProbe?.(id) ?? false);
+  },
   subscribe: () => () => {},
   async prompt() {},
   async close(id) {

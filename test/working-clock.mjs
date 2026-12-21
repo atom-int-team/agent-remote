@@ -132,8 +132,8 @@ console.log("\nA TURN IN FLIGHT");
   t.echoLocal("run the build");
   t.apply({ type: "agent_start" }, clock);
   view.render(t.items, t.busy);
-  check("the working row is on screen", /group-label">Working…</.test(screen(container)));
-  check("with a spinner, not a dead glyph", screen(container).includes('class="spinner"'));
+  check("the working row is on screen", /group-label">Thinking</.test(screen(container)));
+  check("the word itself carries the animation", screen(container).includes("data-sweep") && !screen(container).includes('class="spinner"'));
   check("and the clock starts at zero", screen(container).includes("(0 s)"));
 
   clock += 1000;
@@ -155,16 +155,15 @@ console.log("\nA TURN IN FLIGHT");
   view.render(t.items, t.busy);
   check("a tick writes the seconds in place", screen(container).includes("(3 s)"));
   check(
-    "and does NOT rebuild the card, so the spinner keeps spinning",
+    "and keeps the thinking highlight moving without rebuilding the card",
     container.children.every((el, i) => el.paints === paintsBefore[i]),
     `paints ${JSON.stringify(container.children.map((el) => el.paints))} was ${JSON.stringify(paintsBefore)}`,
   );
   // Repaints still happen for real changes — streaming output, a new step —
   // and the spinner has to survive those too. A negative delay hands the new
   // element the phase the old one had reached.
-  check("the spinner carries a phase offset for the repaints that do happen",
-    /class="spinner"[^>]*animation-delay:-\d+ms/.test(screen(container)),
-    (screen(container).match(/<span class="spinner"[^>]*>/) ?? [""])[0]);
+  check("the thinking highlight carries a phase offset across repaints",
+    /data-sweep style="[^"]*--phase:-\d+ms/.test(screen(container)));
 
   // The tick is once a second; a paint that lands between ticks must not
   // rewrite the card, or an expanded tool body would fight the user's scroll.
@@ -184,6 +183,7 @@ console.log("\nA TURN IN FLIGHT");
   clock += 4000;
   view.render(t.items, t.busy);
   view.expand("gc1");
+  check("the command label carries the highlight", /class="group-copy" data-sweep[^>]*><span class="group-label">Running command</.test(screen(container)));
   check("a running tool shows its own elapsed time", screen(container).includes(">4 s<"), screen(container).match(/elapsed"[^>]*>([^<]*)</)?.[1]);
 
   // A second step folds the pair into the working card, which counts the turn
@@ -193,7 +193,7 @@ console.log("\nA TURN IN FLIGHT");
   t.apply({ type: "tool_execution_start", toolCallId: "c2", toolName: "grep", args: { pattern: "TODO" } }, clock);
   view.render(t.items, t.busy);
   check("and the working card counts the whole turn", screen(container).includes("(8 s)"), screen(container).match(/elapsed"[^>]*>\(([^)]*)\)</)?.[1]);
-  check("with one spinner for the card and one for the live step", screen(container).split('class="spinner"').length - 1 >= 1);
+  check("the expanded running tool also highlights its label", /class="tool-copy" data-sweep[^>]*><span class="tool-name">Searching files</.test(screen(container)));
 
   t.apply({ type: "tool_execution_end", toolCallId: "c2", toolName: "grep", result: { content: [{ type: "text", text: "none" }] } }, clock);
   t.apply({ type: "message_start", message: { role: "assistant", content: [] } }, clock);
@@ -202,7 +202,7 @@ console.log("\nA TURN IN FLIGHT");
   clock += 1000;
   view.render(t.items, t.busy);
   const finished = screen(container);
-  check("when the turn ends the spinner goes with it", !finished.includes('class="spinner"'));
+  check("when the turn ends the live indicators go with it", !finished.includes('class="spinner"') && !finished.includes('class="group-copy" data-sweep'));
   check("and no clock is left running on a finished card", !finished.includes("elapsed"));
 }
 
@@ -326,7 +326,7 @@ console.log("\nONE TURN SAYS ITSELF ONCE");
   clock += 16_000;
   t.apply({ type: "tool_execution_start", toolCallId: "r1", toolName: "bash", args: { command: "sbatch restart.sh" } }, clock);
   view.render(t.items, t.busy);
-  check("once a step is running there is ONE spinner", spinners() === 1, `${spinners()} spinner(s)`);
+  check("the running step owns the live indicator", spinners() === 0 && screen(container).includes('class="group-copy" data-sweep'));
   check("and ONE elapsed clock", clocks() === 1, `${clocks()} clock(s)`);
   check("the one that survives is the group's, whose label IS the step in flight",
     /group-label">Running command</.test(screen(container)), screen(container).match(/group-label">([^<]*)</)?.[1]);
@@ -340,12 +340,36 @@ console.log("\nONE TURN SAYS ITSELF ONCE");
   view.render(t.items, t.busy);
   check("when the step ends the live row takes its marker back", spinners() === 1 && clocks() === 1, `${spinners()} spinner(s), ${clocks()} clock(s)`);
   check("and it is the assistant row, the only thing still running",
-    /group-label">Activity · 1 action</.test(screen(container)), screen(container).match(/group-label">([^<]*)</)?.[1]);
+    /group-label">Activity for 1s · 1 action</.test(screen(container)), screen(container).match(/group-label">([^<]*)</)?.[1]);
 
   t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Restarted." }] } }, clock);
   t.apply({ type: "agent_end" }, clock);
   view.render(t.items, t.busy);
   check("and the finished turn leaves neither behind", spinners() === 0 && clocks() === 0, `${spinners()} spinner(s), ${clocks()} clock(s)`);
+}
+
+console.log("\nREADING EARLIER REPLIES DURING A LIVE TURN");
+{
+  const container = new El();
+  const view = new TranscriptView(container);
+  const t = new Transcript();
+  for (const content of [
+    [{ type: "text", text: "First answer" }],
+    [{ type: "thinking", thinking: "Checking the total" }, { type: "text", text: "Second answer" }],
+  ]) {
+    t.apply({ type: "message_end", message: { role: "assistant", content } }, clock);
+  }
+  view.render(t.items, t.busy);
+  const earlier = [...container.children];
+  const paints = earlier.map(row => row.paints);
+  view.render(t.items, t.busy);
+  check("split thinking and text retain their DOM on an unrelated paint",
+    earlier.every((row, i) => row.paints === paints[i]));
+  t.echoLocal("check again");
+  t.apply({ type: "agent_start" }, clock);
+  view.render(t.items, t.busy);
+  check("starting a new turn preserves every earlier reply's DOM",
+    earlier.every((row, i) => row.paints === paints[i]));
 }
 
 Date.now = realNow;

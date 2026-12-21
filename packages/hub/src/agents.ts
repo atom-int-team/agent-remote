@@ -91,6 +91,8 @@ export interface AgentDefinition {
 
 export const DEFAULT_CODEX_MODEL = "openai/gpt-5.6-terra:medium";
 export const DEFAULT_CODEX_MODELS = [
+	"openai/gpt-6.2-sol",
+	"openai/gpt-6.2-astra",
 	"openai/gpt-5.6-sol",
 	"openai/gpt-5.6-terra",
 	"openai/gpt-5.6-luna",
@@ -130,8 +132,8 @@ export function builtinAgents(): Record<string, AgentDefinition> {
 			modelArgs: [["--model", "{model_id}"], ["--reasoning", "{reasoning}"]],
 			resumeArgs: [["--thread", "{resume}"]],
 			// codex has no such flag, and the session_* tools the delegation prompt
-			// describes are a Pi extension. A codex child is handed the
-			// control-plane environment anyway, where it is simply inert.
+			// describes are a Pi extension. The shim uses the control-plane
+			// environment separately for optional session naming.
 			systemPromptArgs: [],
 			model: DEFAULT_CODEX_MODEL,
 			models: DEFAULT_CODEX_MODELS,

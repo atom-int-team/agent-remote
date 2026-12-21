@@ -7,10 +7,14 @@
 //   - `squeue` going quiet is NOT success. It returns nothing once a job leaves
 //     the queue, and "gone" does not tell COMPLETED from TIMEOUT from CANCELLED.
 //     Reporting a walltime kill as a completion is the failure that would make
-//     the whole feature untrustworthy, so it gets three checks.
-//   - Where accounting is off, `sacct` returns nothing either. Then the honest
-//     answer says the final state is unavailable, and the host is remembered so
-//     the second ssh is not paid again on every poll.
+//     the whole feature untrustworthy, so it gets three checks — and an array
+//     with one timed-out task is not a completed array.
+//   - An `squeue` that FAILED is not an empty queue. Reading it as one once
+//     reported a running job as "Finished as RUNNING".
+//   - Where accounting is down, `sacct` fails. Then the controller's own final
+//     state (kept for MinJobAge) is the answer, else the honest one says the
+//     final state is unavailable; the host is left alone for a while, not
+//     forever, and an empty answer does not condemn it at all.
 //   - A watch that has been failing must SAY SO, in the same channel it would
 //     have reported success in. Silence is what a watch with nothing to report
 //     looks like — this repo has already lost an afternoon to exactly that
@@ -18,7 +22,7 @@
 //   - It survives a hub restart, or the six-hour job outlives the watch.
 //
 //   node test/watches.mjs        (no hub, no cluster, no ssh)
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WatchRegistry } from "../packages/hub/dist/watches.js";
@@ -92,6 +96,10 @@ function fakeExec(script) {
 }
 
 const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+/** What squeue -j says for a job the controller no longer holds (Slurm 20.11 and 25.11 alike). */
+const purged = { code: 1, stdout: "", stderr: "slurm_load_jobs error: Invalid job id specified\n" };
+/** What sacct says on a cluster whose slurmdbd is down — lab's state as of 2026-10-11. */
+const dbDown = { code: 1, stdout: "", stderr: "sacct: error: Sending PersistInit msg: Connection refused\nsacct: error: Problem talking to the database: Connection refused\n" };
 
 /** Force a poll now rather than waiting out a real interval. */
 async function pollNow(watches, id) {
@@ -110,14 +118,14 @@ console.log("\nSLURM — THE HAPPY PATH");
   // running job's actual start, and its node bare.
   const expected = Math.floor(Date.now() / 1000) + 3600;
   const queue = {
-    PLACING: "PENDING|0:00|N/A|(Priority)",
-    PENDING: `PENDING|0:00|${expected}|(Resources)`,
-    RUNNING: `RUNNING|3:12|${expected - 7200}|gpu-k40-03`,
-    gone: "",
+    PLACING: "8213|PENDING|0:00|N/A|(Priority)",
+    PENDING: `8213|PENDING|0:00|${expected}|(Resources)`,
+    RUNNING: `8213|RUNNING|3:12|${expected - 7200}|gpu-k40-03`,
   };
   const exec = fakeExec([
-    ["squeue", () => ok(queue[phase])],
-    ["sacct", () => ok("COMPLETED      0:0")],
+    // Once the controller has forgotten the job, squeue says so on stderr and exits 1.
+    ["squeue", () => (phase === "gone" ? purged : ok(queue[phase]))],
+    ["sacct", () => ok("8213|COMPLETED|0:0")],
   ]);
   const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
   const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "8213" }, sink: "phone", sessionId: "s1" });
@@ -148,8 +156,8 @@ console.log("\nSLURM — GONE IS NOT COMPLETED");
 {
   const notifier = fakeNotifier();
   const exec = fakeExec([
-    ["squeue", ok("")],
-    ["sacct", ok("TIMEOUT      1:0")],
+    ["squeue", purged],
+    ["sacct", ok("9001|TIMEOUT|1:0")],
   ]);
   const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
   const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "9001" }, sink: "phone", sessionId: "s1" });
@@ -159,29 +167,235 @@ console.log("\nSLURM — GONE IS NOT COMPLETED");
 }
 {
   const notifier = fakeNotifier();
-  const exec = fakeExec([["squeue", ok("")], ["sacct", ok("CANCELLED by 1000      0:15")]]);
+  const exec = fakeExec([["squeue", purged], ["sacct", ok("9002|CANCELLED by 1000|0:15")]]);
   const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
   const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "9002" }, sink: "phone", sessionId: "s1" });
   await pollNow(watches, w.id);
   check("a scancel is reported as CANCELLED", notifier.sent[0]?.title?.includes("CANCELLED"), notifier.sent[0]?.title);
 }
 
-// ---- 3. clusters with accounting off ----------------------------------------
+// ---- 3. clusters with accounting down -----------------------------------------
 console.log("\nSLURM — NO ACCOUNTING");
 {
   const notifier = fakeNotifier();
-  const exec = fakeExec([["squeue", ok("")], ["sacct", ok("")]]);
+  const exec = fakeExec([["squeue", ok("123|COMPLETED|4:16||node")], ["sacct", dbDown]]);
   const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "123" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("a confirmed single-job completion needs only the controller lookup", exec.calls.length === 1 && exec.calls[0].command.includes("squeue"));
+  check("the final result includes the runtime", notifier.sent[0]?.body === "Finished as COMPLETED after 4:16.", notifier.sent[0]?.body);
+}
+{
+  // lab: the controller still holds the final state for MinJobAge after the
+  // job ends, and that is the real answer even with slurmdbd down.
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", ok("29310728|FAILED|1:02|1791657000|cnode04")], ["sacct", dbDown]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "29310728" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("squeue -t all is asked, so a finished job is still visible", exec.calls.some((c) => /squeue -h -t all/.test(c.command)), exec.calls[0]?.command);
+  check("the controller's final state is reported", notifier.sent[0]?.title?.endsWith(": FAILED"), notifier.sent[0]?.title);
+  check("not GONE", !/GONE/.test(notifier.sent[0]?.title ?? ""), notifier.sent[0]?.body);
+}
+{
+  let clock = Date.now();
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", purged], ["sacct", dbDown]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec, now: () => clock });
   const a = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "1" }, sink: "phone", sessionId: "s1" });
   await pollNow(watches, a.id);
-  check("it says the final state is unavailable", /unavailable/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
+  check("with neither answering, it says the final state is unavailable", /unavailable/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
   check("rather than claiming success", !/COMPLETED/.test(notifier.sent[0]?.body ?? ""));
+  check("and names why, instead of guessing accounting is off", /Connection refused/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
 
-  const before = exec.calls.filter((c) => c.command.includes("sacct")).length;
+  const sacctCalls = () => exec.calls.filter((c) => c.command.includes("sacct")).length;
+  const before = sacctCalls();
   const b = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "2" }, sink: "phone", sessionId: "s1" });
   await pollNow(watches, b.id);
-  const after = exec.calls.filter((c) => c.command.includes("sacct")).length;
-  check("and does not pay for sacct again on that host", after === before, `${after - before} extra calls`);
+  check("a failed sacct is not asked again straight away", sacctCalls() === before, `${sacctCalls() - before} extra calls`);
+  clock += 16 * 60_000;
+  const c = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "3" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, c.id);
+  check("but is asked again later, in case the database came back", sacctCalls() === before + 1, `${sacctCalls() - before} extra calls`);
+}
+{
+  // Astra's reproduction: one empty answer must not hide a later job's FAILED.
+  let answers = 0;
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", purged], ["sacct", () => ok(++answers === 1 ? "" : "112548|FAILED|1:0")]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const a = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "112547" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, a.id);
+  const b = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "112548" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, b.id);
+  check("an empty sacct does not condemn the host", notifier.sent[1]?.title?.endsWith(": FAILED"), notifier.sent[1]?.title);
+}
+
+// ---- 3b. a controller that did not answer ------------------------------------
+console.log("\nSLURM — A FAILED SQUEUE IS NOT AN EMPTY QUEUE");
+{
+  const notifier = fakeNotifier();
+  const exec = fakeExec([
+    ["squeue", { code: 1, stdout: "", stderr: "slurm_load_jobs error: Socket timed out on send/recv operation\n" }],
+    ["sacct", ok("112548|RUNNING|0:0")],
+  ]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "112548" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("a running job is not reported finished", notifier.sent.length === 0, notifier.sent[0]?.body);
+  check("the poll counts as failed, with the controller's reason", /Socket timed out/.test(watches.get(w.id)?.lastError ?? ""), watches.get(w.id)?.lastError);
+  check("and accounting is not consulted on its behalf", !exec.calls.some((c) => c.command.includes("sacct")));
+  check("the watch keeps going", watches.get(w.id)?.status === "active", watches.get(w.id)?.status);
+  watches.cancel(w.id);
+}
+{
+  // squeue answered and no longer has it: a RUNNING accounting row is stale.
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", purged], ["sacct", ok("777|RUNNING|0:0")]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "777" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("a stale RUNNING record never reads as finished-as-RUNNING", !/Finished as RUNNING/.test(notifier.sent[0]?.body ?? "") && notifier.sent[0]?.title?.endsWith(": GONE"), `${notifier.sent[0]?.title} — ${notifier.sent[0]?.body}`);
+}
+{
+  // squeue answered, then the connection dropped before sacct could.
+  let sshDown = true;
+  const notifier = fakeNotifier();
+  const exec = fakeExec([
+    ["squeue", purged],
+    ["sacct", () => (sshDown ? { code: 255, stdout: "", stderr: "ssh: connect to host mycluster port 22: Connection timed out\n" } : ok("112548|FAILED|1:0"))],
+  ]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "112548" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("ssh failing at the sacct step is a failed poll, not a final answer", notifier.sent.length === 0 && watches.get(w.id)?.status === "active", notifier.sent[0]?.body);
+  check("with ssh's reason", /Connection timed out/.test(watches.get(w.id)?.lastError ?? ""), watches.get(w.id)?.lastError);
+  sshDown = false;
+  await pollNow(watches, w.id);
+  check("and the retry gets the real outcome, accounting not written off", notifier.sent[0]?.title?.endsWith(": FAILED"), notifier.sent[0]?.title);
+}
+{
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", purged], ["sacct", { code: 127, stdout: "", stderr: "bash: sacct: command not found\n" }]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "41" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("a cluster with no sacct at all answers unavailable", /unavailable.*command not found/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
+}
+{
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", purged], ["sacct", ok("31|OUT_OF_MEMORY|0:125")]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "31" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("sacct is asked in parsable form", exec.calls.some((c) => /sacct .* -P /.test(c.command)), exec.calls.find((c) => c.command.includes("sacct"))?.command);
+  check("so a long state name arrives whole", notifier.sent[0]?.title?.endsWith(": OUT_OF_MEMORY"), notifier.sent[0]?.title);
+}
+
+// ---- 3c. arrays ---------------------------------------------------------------
+console.log("\nSLURM — AN ARRAY IS EVERY TASK");
+{
+  // Job 112500 on 2026-10-11: one endpoint converged, the other hit its walltime.
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", purged], ["sacct", ok("112500_0|COMPLETED|0:0\n112500_1|TIMEOUT|0:0\n")]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "112500" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("a timed-out task makes the array TIMEOUT, not COMPLETED", notifier.sent[0]?.title?.endsWith(": TIMEOUT"), notifier.sent[0]?.title);
+  check("with the tally", /1 COMPLETED, 1 TIMEOUT/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
+  check("naming the task that did not complete", /112500_1 TIMEOUT/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
+}
+{
+  const notifier = fakeNotifier();
+  const exec = fakeExec([["squeue", ok("4242_7|RUNNING|12:00|1791657000|node3\n4242_[8-11%2]|PENDING|0:00|N/A|(JobArrayTaskLimit)\n4242_6|COMPLETED|11:00|1791656000|node2\n")]]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "4242" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check("an array with a running task is not done", notifier.sent.length === 0, notifier.sent[0]?.body);
+  check("and reads as its running task, then the tally", watches.get(w.id)?.lastResult === "RUNNING on node3 after 12:00 — array: 1 RUNNING, 4 PENDING, 1 COMPLETED", watches.get(w.id)?.lastResult);
+  watches.cancel(w.id);
+}
+{
+  // Without accounting, a task that failed early has left squeue by the time
+  // the last one ends. The watch saw it fail and must still say so.
+  let phase = 0;
+  const notifier = fakeNotifier();
+  const exec = fakeExec([
+    ["squeue", () => ok(phase === 0 ? "500_0|FAILED|0:30|1791657000|cnode04\n500_1|RUNNING|5:00|1791657000|cnode05\n" : "500_1|COMPLETED|9:00|1791657000|cnode05\n")],
+    ["sacct", dbDown],
+  ]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "500" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  phase = 1;
+  await pollNow(watches, w.id);
+  check("a task seen failing earlier still fails the array", notifier.sent[0]?.title?.endsWith(": FAILED"), notifier.sent[0]?.title);
+  check("by name", /500_0 FAILED/.test(notifier.sent[0]?.body ?? ""), notifier.sent[0]?.body);
+}
+
+// Membership and failures survive controller purging and a hub restart.
+for (const pendingRange of [false, true]) {
+  let phase = 0;
+  const notifier = fakeNotifier();
+  const exec = fakeExec([
+    ["squeue", () => ok(phase === 0
+      ? (pendingRange ? "600_[0-1%2]|PENDING|0:00|N/A|(Priority)" : "600_0|RUNNING|1:00||node1\n600_1|RUNNING|1:00||node2")
+      : "600_1|COMPLETED|2:00||node2")],
+    ["sacct", dbDown],
+  ]);
+  let watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "600" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  // Restore exactly the persisted membership, without involving other test watches.
+  const persisted = JSON.parse(readFileSync(join(state, "watches", `${w.id}.json`), "utf8"));
+  check("known membership is persisted", Object.keys(persisted.slurmTasks).length === 2);
+  phase = 1;
+  const outcome = await watches.observeSlurm(persisted);
+  check(`missing ${pendingRange ? "pending-range" : "running"} task prevents success`, outcome.state === "GONE" && /600_0/.test(outcome.summary), outcome.summary);
+  watches.cancel(w.id);
+}
+{
+  let phase = 0;
+  const notifier = fakeNotifier();
+  const exec = fakeExec([
+    ["squeue", () => ok(phase === 0 ? "601_[0-1]|PENDING|0:00||" : "601_1|COMPLETED|1:00||node")],
+    ["sacct", ok("601_0|COMPLETED|0:0\n601_1|COMPLETED|0:0")],
+  ]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "601" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id); phase = 1; await pollNow(watches, w.id);
+  check("accounting resolves previously pending membership without double counting", notifier.sent[0]?.title.endsWith(": COMPLETED") && /2 COMPLETED/.test(notifier.sent[0]?.body), notifier.sent[0]?.body);
+}
+for (const withFailure of [true, false]) {
+  let phase = 0;
+  const completed = Array.from({ length: 1000 }, (_, i) => `700_${i}|COMPLETED|1:00||node`).join("\n");
+  const exec = fakeExec([
+    ["squeue", () => ok(phase === 0
+      ? completed + `\n700_1000|${withFailure ? "FAILED" : "COMPLETED"}|1:00||node\n700_1001|RUNNING|1:00||node`
+      : "700_1001|COMPLETED|2:00||node")],
+    ["sacct", dbDown],
+  ]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier: fakeNotifier(), log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "700" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  const persisted = JSON.parse(readFileSync(join(state, "watches", `${w.id}.json`), "utf8"));
+  check("large array storage stays bounded and records overflow", Object.keys(persisted.slurmTasks).length === 1000 && persisted.slurmTasksOverflow);
+  phase = 1;
+  const outcome = await watches.observeSlurm(persisted);
+  check("overflow never manufactures complete success", outcome.state === (withFailure ? "FAILED" : "GONE") && /incomplete/.test(outcome.summary), outcome.summary);
+  if (withFailure) check("purged overflow failure survives persistence", /700_1000 FAILED/.test(outcome.summary), outcome.summary);
+  watches.cancel(w.id);
+}
+for (const code of [124, 255]) {
+  const notifier = fakeNotifier();
+  const exec = fakeExec([
+    ["squeue", ok("800|COMPLETED|1:00||node")],
+    ["sacct", { code, stdout: "", stderr: "accounting connection timed out" }],
+  ]);
+  const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
+  const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "800" }, sink: "phone", sessionId: "s1" });
+  await pollNow(watches, w.id);
+  check(`accounting exception ${code} preserves controller completion`, notifier.sent[0]?.title.endsWith(": COMPLETED") && watches.get(w.id)?.failures === 0, notifier.sent[0]?.body);
 }
 
 // ---- 4. the flexibility valve ------------------------------------------------
@@ -224,7 +438,7 @@ console.log("\nHEALTH");
   let broken = true;
   const notifier = fakeNotifier();
   const exec = fakeExec([
-    ["squeue", () => (broken ? { code: 255, stdout: "", stderr: "ssh: connect to host lab port 22: No route to host" } : ok("RUNNING|0:10||node1"))],
+    ["squeue", () => (broken ? { code: 255, stdout: "", stderr: "ssh: connect to host lab port 22: No route to host" } : ok("5|RUNNING|0:10||node1"))],
   ]);
   const watches = new WatchRegistry({ config: config(), registry: fakeRegistry(), notifier, log: () => {}, exec });
   const w = watches.create({ kind: "slurm_job", host: "lab", spec: { jobId: "5" }, sink: "phone", sessionId: "s1" });
