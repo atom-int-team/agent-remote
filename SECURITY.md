@@ -28,8 +28,20 @@ this is a small project.
   directory), so no other account on the hub can drive them or read their event
   stream.
 - **The file route is read-only**, refuses `runner = "local"` hosts, never
-  renders scriptable documents inline, and passes paths to the far side as
-  single-quoted arguments.
+  serves scriptable documents as executable HTML, and passes paths to the far
+  side as single-quoted arguments. Opt-in HTML previews are downloaded as inert
+  bytes and executed only in an opaque-origin, script-only sandboxed iframe.
+  The frame receives no token or application capabilities. Its content policy
+  blocks external resources; the application shell's frame policy also blocks
+  frame URL navigation. Preview reads are limited to 32 MiB and must complete
+  successfully before execution.
+- **The read-only operations API (`/ops/v1/*`) is inert by default.** It returns
+  `404` unless `<state>/ops-token` exists as a `0600` file (length ≥ 16) whose
+  value differs from the pairing token. Even when enabled, it allows only
+  `GET`/`HEAD`, checks the bearer token in constant time per request (so
+  removing or rotating the file takes effect immediately without restarting the
+  hub), and requires a direct loopback socket with a loopback `Host` header and
+  no reverse-proxy forwarding headers.
 - **Secrets stay out of the repository.** `.gitignore` covers every `*.toml` but
   the example, and the hub never writes your config.
 - **Interactive credentials are never persisted.** Passwords, OTPs and provider
@@ -37,6 +49,15 @@ this is a small project.
   chat logs or the reconnect queue, and never replayed.
 
 ## Known limitations
+
+### HTML preview resource use
+
+The HTML sandbox separates a document from the application's DOM, storage,
+credentials, and authenticated APIs. It is not a CPU or memory quota. A document
+can consume substantial browser resources even when its source fits within the
+32 MiB limit. Preview only files you intended to open; close the preview or tab
+if a visualization becomes unresponsive. Downloading and opening the original
+HTML outside Agent Remote does not retain Agent Remote's sandbox policies.
 
 These are real, current, and decide whether particular deployments are safe. None
 is theoretical.
@@ -122,6 +143,7 @@ redeem a secret you issued.
 | What | Where | Mode |
 |---|---|---|
 | pairing token | `<state>/token`, or `[server] token` | 0600 |
+| ops API token (optional) | `<state>/ops-token` | 0600 |
 | model API key | the hub's environment, via `<state>/hub.env` | 0600 |
 | Web Push keys | `<state>/push/` | private |
 | TLS key | wherever `tls_key` points | private |

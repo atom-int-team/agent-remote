@@ -11,9 +11,11 @@ import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { DEFAULT_CONFIG_PATH, type Config, ConfigError, isLoopback, loadConfig } from "./config.js";
 import { resolveToken } from "./auth.js";
+import { startAutoArchive } from "./auto-archive.js";
 import { createControlServer } from "./control.js";
 import { createFileRoute } from "./files.js";
 import { createHttpServer } from "./http.js";
+import { createOpsRoute } from "./ops.js";
 import { LlmProxy } from "./llm-proxy.js";
 import { Notifier } from "./notify.js";
 import { clientDist } from "./paths.js";
@@ -144,10 +146,11 @@ async function main(): Promise<void> {
 	// readable line when this is absent rather than 404ing a verb that exists.
 	const watches = config.watches.enabled ? new WatchRegistry({ config, registry, notifier, log }) : undefined;
 	watches?.start();
+	const stopAutoArchive = startAutoArchive({ registry, watches, notifier, hours: config.supervision.autoArchiveHours, log });
 
 	// Started before the public port: a control plane that cannot bind must fail
 	// here, not on the first tool call from a compute node an hour later.
-	const control = config.agentControl.enabled ? createControlServer({ config, registry, watches, log }) : undefined;
+	const control = config.agentControl.enabled ? createControlServer({ config, registry, watches, notifier, log }) : undefined;
 	if (control) {
 		try {
 			await control.start();
@@ -164,10 +167,12 @@ async function main(): Promise<void> {
 	// pairing token, so it is exactly as reachable as the transcript that names
 	// the path, and refuses `runner = "local"` hosts outright.
 	const files = createFileRoute({ config, registry, token: tokenInfo.token, log });
-	const pushRoute = push ? createPushRoute({ store: push, token: tokenInfo.token, log }) : undefined;
-	const server = createHttpServer({ root: clientDist(), log, tls, routes: pushRoute ? [files, pushRoute] : [files] });
+	const pushRoute = createPushRoute({ store: push, token: tokenInfo.token, log });
+	const opsRoute = createOpsRoute({ stateDir: config.stateDir, phoneToken: tokenInfo.token, registry, watches, log });
+	const server = createHttpServer({ root: clientDist(), log, tls, routes: [files, pushRoute, opsRoute] });
 	const piAccounts = new PiAccounts(config.hubPi, config.hubPiEnabled, config.stateDir, config.hubPiHosts);
 	registry.startCheck = (host, agent) => piAccounts.startRefusal(host, agent);
+	registry.setPiAccounts(piAccounts);
 	piAccounts.start();
 	const wss = attachWebSocket({ server, registry, presence, token: tokenInfo.token, version: VERSION, log, piAccounts, watches });
 
@@ -246,6 +251,7 @@ async function main(): Promise<void> {
 	}
 
 	const shutdown = async (signal: string) => {
+		stopAutoArchive();
 		piAccounts.shutdown();
 		sshHosts.cancel();
 		log(`\n${signal} — shutting down. Cluster allocations and agents are left running.`);

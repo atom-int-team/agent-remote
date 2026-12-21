@@ -8,7 +8,9 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { join, isAbsolute } from "node:path";
+import { tmpdir } from "node:os";
 import { homedir } from "node:os";
 import { createServer } from "node:net";
 import { connect } from "node:net";
@@ -153,7 +155,37 @@ export interface Forward {
 	targetPort: number;
 }
 
+export interface UnixForward {
+	localPath: string;
+	remotePath: string;
+}
+
+/** A fresh private directory prevents another local user claiming the listener. */
+export function createPrivateSocketPath(): { path: string; cleanup: () => void } {
+	const dir = mkdtempSync(join(realpathSync(tmpdir()), "mcodex-"));
+	return { path: join(dir, "runner.sock"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function validateUnixForward(f: UnixForward): void {
+	for (const path of [f.localPath, f.remotePath]) {
+		if (!isAbsolute(path) || /[:\r\n\0]/.test(path)) throw new Error("Unix forward requires absolute paths without colons or control characters");
+	}
+	const parent = f.localPath.slice(0, f.localPath.lastIndexOf("/")) || "/";
+	const st = lstatSync(parent);
+	if (!st.isDirectory() || realpathSync(parent) !== parent || st.uid !== process.getuid?.() || (st.mode & 0o077)) {
+		throw new Error("Unix forward parent must be a private directory owned by this user, without symlinks");
+	}
+	try {
+		lstatSync(f.localPath);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw err;
+	}
+	throw new Error("Unix forward listener path already exists");
+}
+
 export interface TunnelOptions {
+	unixForwards?: UnixForward[];
 	/** Alias to jump through, e.g. the login node. Omit for a direct connection. */
 	jumpAlias?: string;
 	/** Target as OpenSSH should address it — "user@node", or a plain alias. */
@@ -187,6 +219,10 @@ export class Tunnel {
 		this.forwards = forwards;
 		child.stderr?.on("data", (c) => {
 			this.stderrBuf = (this.stderrBuf + c).slice(-8192);
+		});
+		child.on("error", (error) => {
+			this.stderrBuf = String(error);
+			this.closed = true;
 		});
 		child.on("close", (code, signal) => {
 			this.closed = true;
@@ -234,6 +270,10 @@ export async function openTunnel(opts: TunnelOptions): Promise<Tunnel> {
 		// setting in the user's ssh_config.
 		args.push(`-${f.type}`, `127.0.0.1:${f.bindPort}:${f.targetHost}:${f.targetPort}`);
 	}
+	for (const f of opts.unixForwards ?? []) {
+		validateUnixForward(f);
+		args.push("-o", "StreamLocalBindMask=0177", "-o", "StreamLocalBindUnlink=no", "-L", `${f.localPath}:${f.remotePath}`);
+	}
 	args.push(opts.target);
 
 	const child = spawn("ssh", args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -253,9 +293,24 @@ export async function openTunnel(opts: TunnelOptions): Promise<Tunnel> {
 			await sleep(250);
 		}
 	}
+	for (const f of opts.unixForwards ?? []) {
+		for (;;) {
+			if (!tunnel.alive) throw new Error(`ssh tunnel to ${opts.target} exited: ${tunnel.stderr || "no output"}`);
+			try {
+				const st = lstatSync(f.localPath);
+				if (!st.isSocket() || st.uid !== process.getuid?.() || (st.mode & 0o077)) throw new Error("unsafe Unix forward listener");
+				break;
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "ENOENT") { tunnel.close(); throw err; }
+			}
+			if (Date.now() > deadline) { tunnel.close(); throw new Error("ssh Unix forward did not open in time"); }
+			await sleep(50);
+		}
+	}
+	// RunnerLink must still perform its protocol hello before treating this as ready.
 	// A reverse-only tunnel has nothing local to poll; give ssh a moment to fail
 	// loudly on ExitOnForwardFailure rather than reporting a phantom success.
-	if (localForwards.length === 0) {
+	if (localForwards.length === 0 && !opts.unixForwards?.length) {
 		await sleep(1000);
 		if (!tunnel.alive) throw new Error(`ssh tunnel to ${opts.target} exited: ${tunnel.stderr || "no output"}`);
 	}

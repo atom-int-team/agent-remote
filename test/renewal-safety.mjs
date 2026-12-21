@@ -62,6 +62,10 @@ console.log("\nHANDOVER");
 
   // A first `ensure()` has no previous node; there is nothing to close.
   check("no previous allocation → no gap needed", handoverNeedsGap(undefined, "cnode21", deps()) === false);
+  check("reverse transport shares login-node ports even on different compute nodes",
+    handoverNeedsGap("cnode21", "cnode07", deps(), "reverse") === true);
+  check("reverse transport with no service forwards keeps overlap",
+    handoverNeedsGap("cnode21", "cnode07", deps({ controlEnabled: false }), "reverse") === false);
 }
 
 // ---- the retry storm -------------------------------------------------------

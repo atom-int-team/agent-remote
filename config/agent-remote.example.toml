@@ -139,6 +139,24 @@ proxy = false
 
 # ── Hosts ─────────────────────────────────────────────────────────────────────
 # One [hosts.<name>] block per machine. <name> is what shows up in the app.
+#
+# Development-only shared mcodex backend (leave disabled in production until
+# docs/design/codex-native-prototype.md compatibility gates pass). Add these to
+# an EXISTING SSH cluster host block; Pi and saved exec sessions keep their backend:
+#
+# mcodex_nodes = ["node01", "node02"]
+# mcodex_login_host = "login01" # optional: enforce locking on this specific login hostname
+# mcodex_new_sessions = false # retain native bindings/history; don't route new chats yet
+# mcodex_handoff = false # enable only after docs/mcodex-handoff.md acceptance
+# mcodex_python = "/home/alice/miniconda3/bin/python" # Python >=3.9 on the login node
+# mcodex_ensure_path = "~/.agent-remote/bin/mcodex-ensure.py"
+#
+# With mcodex_new_sessions = true, new Codex sessions route to hidden <host>@<node>
+# hosts automatically (true is the default when nodes are configured). The public
+# host must use an ssh_alias reaching the designated login node; all
+# allocation creation is serialized THERE, never on shared-FS compute clients.
+# Requires matched native helpers and reviewed mcodex batch launcher changes.
+# No TCP fallback; no adoption of allocations predating the bridge.
 
 [hosts.here]
 # "local" — the agent runs on the hub itself. The simplest deployment, and the
@@ -257,12 +275,12 @@ read_bytes = 32768
 # one delivery of one answer to one sink. New things to watch never touch
 # delivery; new places to deliver never touch watching.
 #
-# Off by default. Everything under [notify] is policy, and the policy is as much
+# Available by default; devices must subscribe. Everything under [notify] is policy, as much
 # the design as the plumbing: notification systems die of fatigue, and you only
 # have to mute one once for the feature to be over.
 
 [notify]
-enabled = false
+enabled = true
 
 # Web Push to devices that have subscribed through Settings → Notifications.
 # On by default: being ready costs one key pair, generated once into
@@ -368,6 +386,11 @@ idle_grace_minutes = 30
 # idle_grace_minutes: this one gives a node back mid-walltime, that one declines
 # to take a fresh one.
 idle_timeout_minutes = 120
+
+# Keep transcripts in Recents, but archive conversations after a day of inactivity.
+# Active work, queued prompts and watches protect the whole conversation tree.
+# This does not keep Slurm allocations booked for a day; zero disables archiving.
+auto_archive_hours = 24
 
 # How often the hub pings the runner.
 heartbeat_seconds = 20

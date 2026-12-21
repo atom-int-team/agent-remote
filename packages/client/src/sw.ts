@@ -23,6 +23,19 @@ declare const self: ServiceWorkerGlobalScope;
 const CACHE = "agent-remote-shell-v2";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest?v=2", "/icon-v2-180.png", "/icon-v2-512.png"];
 
+function bypassCache(url: URL): boolean {
+	return url.pathname.startsWith("/ws") || url.pathname.startsWith("/healthz") || url.pathname.startsWith("/file") ||
+		/^\/(?:api|push)(?:\/|$)/.test(url.pathname) ||
+		(url.pathname === "/manifest.webmanifest" && url.searchParams.has("token"));
+}
+
+function unsuitableForCache(request: Request, response: Response): boolean {
+	if (/\bno-store\b/i.test(response.headers.get("cache-control") ?? "")) return true;
+	// Older hubs returned the HTML shell at missing chunk URLs.
+	return /^\/assets\/.*\.(?:m?js|css)$/i.test(new URL(request.url).pathname) &&
+		/^text\/html\b/i.test(response.headers.get("content-type") ?? "");
+}
+
 self.addEventListener("install", (event) => {
 	event.waitUntil(
 		caches
@@ -35,12 +48,19 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-	event.waitUntil(
-		caches
-			.keys()
-			.then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-			.then(() => self.clients.claim()),
-	);
+	event.waitUntil((async () => {
+		const keys = await caches.keys();
+		await Promise.all(keys.filter(key => key.startsWith("agent-remote-shell-") && key !== CACHE).map(key => caches.delete(key)));
+		const cache = await caches.open(CACHE);
+		await Promise.all((await cache.keys()).map(async request => {
+			if (!bypassCache(new URL(request.url))) {
+				const response = await cache.match(request);
+				if (!response || !unsuitableForCache(request, response)) return;
+			}
+			await cache.delete(request);
+		}));
+		await self.clients.claim();
+	})());
 });
 
 /**
@@ -110,17 +130,22 @@ self.addEventListener("notificationclick", (event) => {
 
 self.addEventListener("fetch", (event) => {
 	const request = event.request;
-	if (request.method !== "GET") return;
+	if (request.method !== "GET" || request.cache === "no-store") return;
 
 	const url = new URL(request.url);
 	// Never touch the hub's API or the socket.
-	if (url.origin !== self.location.origin) return;
-	// `/file` is in here for two reasons, and either alone would be enough: the
-	// network-first branch below caches every ok/basic GET, so left alone it
-	// would pack the shell cache with figures a phone will never open twice —
-	// and it would keep a copy of someone's report in a cache the hub told it
-	// (`private, no-store`) not to keep. See docs/files.md.
-	if (url.pathname.startsWith("/ws") || url.pathname.startsWith("/healthz") || url.pathname.startsWith("/file")) return;
+	if (url.origin !== self.location.origin || bypassCache(url)) return;
+
+	const fromNetwork = () => fetch(request).then(response => {
+		if (response.ok && response.type === "basic") {
+			const copy = unsuitableForCache(request, response) ? undefined : response.clone();
+			event.waitUntil(caches.open(CACHE).then(async cache => {
+				if (copy) await cache.put(request, copy);
+				else await cache.delete(request);
+			}));
+		}
+		return response;
+	});
 
 	// A fingerprinted asset is immutable by construction: cache-first, and only
 	// reach the network the first time this exact URL is seen. The hub sends
@@ -128,39 +153,21 @@ self.addEventListener("fetch", (event) => {
 	// either way — but a home-screen app opened in a tunnel has no warm HTTP
 	// cache and this is the difference between opening and not.
 	if (url.pathname.startsWith("/assets/")) {
-		event.respondWith(
-			caches.match(request).then(
-				(cached) =>
-					cached ??
-					fetch(request).then((response) => {
-						if (response.ok && response.type === "basic") {
-							const copy = response.clone();
-							void caches.open(CACHE).then((cache) => cache.put(request, copy));
-						}
-						return response;
-					}),
-			),
-		);
+		event.respondWith(caches.open(CACHE).then(cache => cache.match(request)).then(cached => cached ?? fromNetwork()));
 		return;
 	}
 
 	// Network-first, falling back to the cached shell. The app should always
 	// prefer fresh code; the cache exists for the tunnel, not for speed.
 	event.respondWith(
-		fetch(request)
-			.then((response) => {
-				if (response.ok && response.type === "basic") {
-					const copy = response.clone();
-					void caches.open(CACHE).then((cache) => cache.put(request, copy));
-				}
-				return response;
-			})
+		fromNetwork()
 			.catch(async () => {
-				const cached = await caches.match(request);
+				const cache = await caches.open(CACHE);
+				const cached = await cache.match(request);
 				if (cached) return cached;
 				// A navigation with nothing cached still gets the shell.
 				if (request.mode === "navigate") {
-					const shell = await caches.match("/index.html");
+					const shell = await cache.match("/index.html");
 					if (shell) return shell;
 				}
 				return new Response("offline", { status: 503, headers: { "content-type": "text/plain" } });

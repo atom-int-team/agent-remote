@@ -101,7 +101,7 @@ async function run(name, params, signal) {
 console.log("\nREGISTRATION");
 {
   const expected = [
-	  "session_result", "session_start", "sessions_list", "models_list", "session_read", "session_wait", "session_say", "session_stop",
+	  "session_set_title", "session_result", "session_start", "sessions_list", "models_list", "session_read", "session_wait", "session_say", "session_stop",
     // Codex history: read-only discovery, plus the one that turns a thread into
     // a session. See docs/agent-control-plane.md.
     "codex_threads", "codex_read", "codex_adopt",

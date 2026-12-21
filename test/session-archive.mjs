@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync, append
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionRegistry } from "../packages/hub/dist/session-registry.js";
+import { SessionLog } from "../packages/hub/dist/session-log.js";
 import { builtinHostAgents } from "../packages/hub/dist/config.js";
 
 let failures = 0;
@@ -108,8 +109,12 @@ check("archived state survives a hub restart", registry.list().find((item) => it
 check("the completion cursor survives with it", registry.list().find((item) => item.sessionId === id)?.completedSeq === completedSeq);
 check("the renamed title survives with it", registry.list().find((item) => item.sessionId === id)?.title === "Renamed durable session");
 
+registry.get(id).lastEvent = Date.now() - 25 * 3600_000;
+const resumedAt = Date.now();
 await registry.resume(id);
 await running(registry, id);
+check("explicit resume grants a fresh activity window", registry.get(id).lastEvent >= resumedAt);
+check("the resume activity survives a restart", new SessionLog(join(stateDir, "sessions"), registry.get(id).meta).lastEvent >= resumedAt);
 check("resume clears the persisted archive marker", meta(id).archived === false, JSON.stringify(meta(id)));
 check("resume reuses the recorded agent context", spawns().at(-1)?.includes("/tmp/archive-context.jsonl"), JSON.stringify(spawns().at(-1)));
 

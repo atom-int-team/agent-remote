@@ -2,6 +2,9 @@
 <html lang="en">
 	<head>
 		<meta charset="utf-8" />
+		<!-- srcdoc can execute inline scripts; this inherited policy prevents it
+		     navigating its own frame to the hub or another origin. -->
+		<meta http-equiv="Content-Security-Policy" content="frame-src 'none'" />
 		<!-- viewport-fit=cover is what lets safe-area insets work on a notched phone -->
 		<meta
 			name="viewport"

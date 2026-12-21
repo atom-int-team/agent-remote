@@ -17,6 +17,7 @@ documentation is the one that has to be right.
 | [agent-control-plane.md](agent-control-plane.md) | letting an agent drive other agents: the design and its phases |
 | [notifications.md](notifications.md) | watches and notifications: the design and its phases |
 | [files.md](files.md) | opening a file the agent names by path — built, with what the design did not settle |
+| [html-previews.md](html-previews.md) | interactive, self-contained HTML inside an isolated file viewer |
 | [artifacts.md](artifacts.md) | the other half: capturing plots a job writes. Designed, not built |
 
 The wire protocols themselves are not a design record — they are reference

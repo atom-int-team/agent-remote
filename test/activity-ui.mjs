@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+const { chromium } = await import(process.env.MA_PLAYWRIGHT_MODULE || "playwright");
 import { createHttpServer } from "../packages/hub/dist/http.js";
 import { attachWebSocket } from "../packages/hub/dist/ws-client.js";
 
@@ -18,6 +18,12 @@ const status = (state, detail) => ({ type: "status", sessionId: id, seq: ++seq, 
 const assistant = (type, text) => event({ type: "message_end", message: { role: "assistant", content: [{ type, [type === "thinking" ? "thinking" : "text"]: text }] } });
 const start = (toolCallId, toolName, args) => event({ type: "tool_execution_start", toolCallId, toolName, args });
 const end = (toolCallId, toolName, text, details) => event({ type: "tool_execution_end", toolCallId, toolName, result: { content: [{ type: "text", text }], details } });
+const shellCommand = `node test/layout.mjs ${"long-argument-".repeat(30)}\nprintf '<done> & ready'`;
+const commandOutput = `OUTPUT START\n${"browser test output\n".repeat(10500)}OUTPUT END\n`;
+const answerCode = "if (a < b && ready) {\n  report('done');\n}";
+const codeReply = "I’ll check the session controls while it runs.\n\n```js\n" + answerCode + "\n```";
+const plainReply = "The session is available above. You can open it to follow its progress.";
+const earlier = Date.now() - 82_000;
 const entries = [
   status("starting", "checking the queue on lab"),
   status("queued", "queued as 29302218"),
@@ -27,14 +33,14 @@ const entries = [
   end("child-start", "session_start", "Session created", { sessionId: childId }),
   assistant("thinking", "Confirming the session was created."),
   assistant("text", "Created a Codex session and asked it to wait for 60 seconds."),
-  assistant("text", "I’ll check the session controls while it runs."),
-  start("command-one", "bash", { command: "rg -n 'hover|focus-visible' packages/client/src/styles.css" }),
+  assistant("text", codeReply),
+  { ...start("command-one", "bash", { command: "rg -n 'hover|focus-visible' packages/client/src/styles.css" }), ts: earlier },
   end("command-one", "bash", "Matched hover and focus styles."),
-  start("command-two", "bash", { command: `node test/layout.mjs ${"long-argument-".repeat(30)}` }),
-  end("command-two", "bash", `${"browser test output\n".repeat(80)}OUTPUT END`),
+  start("command-two", "bash", { command: shellCommand }),
+  end("command-two", "bash", commandOutput),
   event({ type: "message_end", message: { role: "assistant", content: [
     { type: "thinking", thinking: "Checking session availability." },
-    { type: "text", text: "The session is available above. You can open it to follow its progress." },
+    { type: "text", text: plainReply },
   ] } }),
   event({ type: "agent_end" }),
   event({ type: "wake_message", text: `[automated wake-up from the hub, not the user]\n[w_1d4061d9] Prepare and submit ensemble: partial. ${"Training awaits its dependencies; no completed training outcome is claimed. ".repeat(15)}\n/home/common/project/${"long-directory-".repeat(35)}/README.md\nContinue the task and verify the final outputs.` }),
@@ -78,7 +84,7 @@ const server = createHttpServer({ root: fileURLToPath(new URL("../packages/clien
 const wss = attachWebSocket({ server, registry, presence: { attach() {}, detach() {}, drop() {} }, token: "test-token", version: "test", log: () => {} });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch();
+const browser = await chromium.launch({...(process.env.MA_CHROME_PATH ? {executablePath:process.env.MA_CHROME_PATH} : {})});
 const errors = [];
 
 try {
@@ -127,7 +133,7 @@ try {
     assert.equal(await group.getAttribute("aria-expanded"), "false", "and is not counted as an action");
 
     if (phone) {
-      for (const control of [group, page.locator(".child-session"), page.locator(".session-status > summary")]) {
+      for (const control of [group, page.locator(".child-session"), page.locator("#connection-button")]) {
         assert.ok((await control.boundingBox()).height >= 44, "phone controls are at least 44px high");
       }
     } else {
@@ -137,12 +143,12 @@ try {
     }
     if (shots) await page.screenshot({ path: join(shots, `activity-${width}.png`) });
 
-    await page.locator(".session-status > summary").click();
+    await page.locator("#connection-button").click();
     assert.match(await page.locator("#session-connection-events").innerText(), /Waiting in queue[\s\S]*Paused while idle[\s\S]*3 updates[\s\S]*Connected/);
     assert.equal(await page.locator("#session-connection-events li").count(), 3, "recent events stay short and combine repeated updates");
     assert.equal(await page.locator("#session-id").getAttribute("title"), id);
     assert.equal(await page.locator("#session-id").innerText(), "11111111…1111");
-    assert.ok(await page.locator(".session-status-body").evaluate((el) => el.scrollHeight <= el.clientHeight), "the preview does not need a nested scroll box");
+    assert.ok((await page.locator("#session-status").boundingBox()).height <= 844 * .4 + 1, "connection preview stays within 40% of the viewport");
     assert.ok(await page.locator("#transcript").evaluate((el) => el.clientHeight > 200), "details leave room for the conversation on phones");
     if (shots) await page.screenshot({ path: join(shots, `session-details-${width}.png`) });
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -169,7 +175,7 @@ try {
     await fullLog.click();
     await page.mouse.click(1, 1);
     assert.equal(await dialog.isVisible(), false, "the backdrop dismisses the log");
-    await page.locator(".session-status > summary").click();
+    await page.locator("#connection-button").click();
 
     await group.focus();
     await page.keyboard.press("Enter");
@@ -186,9 +192,25 @@ try {
       assert.equal(await page.locator("#inspector-region").isVisible(), true, "wide screens retain the inspector");
     }
     await group.click();
-    await page.getByRole("button", { name: "Activity · 2 actions", exact: true }).click();
+    await page.getByRole("button", { name: "Activity for 1m 22s · 2 actions", exact: true }).click();
     const command = page.locator(".group-body .tool-head").last();
     await command.click();
+    const details = page.locator(width < 1400 ? ".tool-body" : "#inspector-region");
+    for (const [area, name, expected] of [
+      [details, "Copy command", shellCommand],
+      [details, "Copy output", commandOutput],
+      [page.locator("#transcript"), "Copy code", answerCode],
+      [page.locator(".item-assistant").filter({ hasText: "I’ll check the session controls" }), "Copy reply", codeReply],
+      [page.locator(".item-assistant").filter({ hasText: plainReply }), "Copy reply", plainReply],
+    ]) {
+      const button = area.getByRole("button", { name, exact: true });
+      assert.equal(await button.innerText(), "", `${name} uses an icon`);
+      const initialIcon = await button.innerHTML();
+      await button.click();
+      await page.waitForFunction(async text => (await navigator.clipboard.readText()) === text, expected);
+      assert.equal(await button.getAttribute("title"), "Copied");
+      assert.notEqual(await button.innerHTML(), initialIcon, `${name} confirms the copy in place`);
+    }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no page overflow at ${width}px`);
     assert.equal(await page.locator("#transcript").evaluate((el) => el.scrollWidth <= el.clientWidth), true, "long input and output stay within the phone transcript");
     if (phone) assert.ok((await command.boundingBox()).height >= 44);
@@ -220,7 +242,7 @@ try {
       await wake.click();
       roster();
       await page.waitForFunction(() => document.querySelector(".child-state").textContent === "Working…");
-      assert.equal(await page.getByRole("button", { name: "Activity · 2 actions", exact: true }).getAttribute("aria-expanded"), "true", "roster updates preserve user expansion");
+      assert.equal(await page.getByRole("button", { name: "Activity for 1m 22s · 2 actions", exact: true }).getAttribute("aria-expanded"), "true", "roster updates preserve user expansion");
       assert.equal(await wake.getAttribute("aria-expanded"), "true", "roster updates preserve wake expansion too");
       await wake.click();
       // A child the roster has not caught up with yet, started WITHOUT naming an

@@ -1,0 +1,11 @@
+{
+  "name": "agent-remote-html-preview-fixtures",
+  "private": true,
+  "type": "module",
+  "scripts": { "prepare-fixtures": "node prepare.mjs" },
+  "dependencies": {
+    "chemiscope": "1.1.0",
+    "jquery": "3.7.1",
+    "plotly.js-dist-min": "2.35.2"
+  }
+}

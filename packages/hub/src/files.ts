@@ -41,19 +41,21 @@ export const FILE_ROUTE = "/file";
  *
  * An image is refused above its cap rather than truncated — half a PNG is a
  * grey box, and "too big to open here, 41 MB" is a usable answer where a
- * spinner is not. Text IS truncated, because the first 2 MB of a report is
- * still a report. Anything else is a download and is not capped: it is
+ * spinner is not. HTML previews likewise require a complete document and
+ * are refused above 32 MiB. Text IS truncated, because the first 2 MB of a
+ * report is still a report. Ordinary downloads are not capped: they are
  * streamed, so neither the login node nor the hub holds it.
  */
 const IMAGE_LIMIT = 8 * 1024 * 1024;
 const TEXT_LIMIT = 2 * 1024 * 1024;
+const HTML_LIMIT = 32 * 1024 * 1024;
 
 /** How long a login node gets to answer `stat` before we give up on it. */
 const STAT_TIMEOUT_MS = 25_000;
 /** How long a stream may go without producing a byte. */
 const STALL_TIMEOUT_MS = 60_000;
 
-export type FileKind = "image" | "markdown" | "text" | "binary";
+export type FileKind = "image" | "markdown" | "text" | "binary" | "html";
 
 /**
  * The extension allowlist — the ONLY thing that decides a Content-Type.
@@ -66,7 +68,8 @@ export type FileKind = "image" | "markdown" | "text" | "binary";
  * localStorage; a scriptable document served inline there would be a
  * same-origin XSS reachable through a link an agent wrote after reading
  * something hostile. Both fall through to `binary` and are downloaded, never
- * rendered.
+ * rendered. Explicit HTML previews keep those same inert download headers;
+ * the client loads their bytes into an isolated preview document.
  */
 const IMAGE_TYPES: Record<string, string> = {
 	".png": "image/png",
@@ -119,6 +122,7 @@ function contentType(path: string, kind: FileKind): string {
  */
 function limitFor(kind: FileKind): number {
 	if (kind === "image") return IMAGE_LIMIT;
+	if (kind === "html") return HTML_LIMIT;
 	if (kind === "markdown" || kind === "text") return TEXT_LIMIT;
 	return Number.POSITIVE_INFINITY;
 }
@@ -339,8 +343,16 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
 	}
 
 	let target: Target;
+	let htmlPreview = false;
 	try {
 		const path = checkPath(url.searchParams.get("path") ?? "");
+		const previews = url.searchParams.getAll("preview");
+		if (previews.length > 0) {
+			if (previews.length !== 1 || previews[0] !== "html" || !/\.html?$/i.test(path)) {
+				throw new HttpError(400, "only preview=html for an .html or .htm file is supported");
+			}
+			htmlPreview = true;
+		}
 		target = resolve(opts, url.searchParams.get("session") ?? "", path);
 	} catch (err) {
 		if (err instanceof HttpError) fail(res, err.status, err.message);
@@ -349,7 +361,7 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
 	}
 
 	const name = basename(target.path) || target.path;
-	const kind = fileKind(target.path);
+	const kind: FileKind = htmlPreview ? "html" : fileKind(target.path);
 
 	let stat: StatResult;
 	try {
@@ -359,6 +371,7 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
 		fail(res, status, (err as Error).message);
 		return;
 	}
+	if (res.destroyed) return;
 
 	switch (stat.kind) {
 		case "missing":
@@ -396,6 +409,10 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
 		fail(res, 413, `${name} is ${humanBytes(stat.size)} — too big to open here (images are capped at ${humanBytes(IMAGE_LIMIT)})`);
 		return;
 	}
+	if (kind === "html" && stat.size > HTML_LIMIT) {
+		fail(res, 413, `${name} is ${humanBytes(stat.size)} — too big to preview here (HTML previews are capped at 32 MiB)`);
+		return;
+	}
 
 	const limit = limitFor(kind);
 	const truncated = stat.size > limit;
@@ -413,7 +430,7 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
 		"x-file-name": encodeURIComponent(name),
 		"x-file-host": target.host,
 		// Inline only for what the allowlist actually knows how to render.
-		"content-disposition": `${kind === "binary" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+		"content-disposition": `${kind === "binary" || kind === "html" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`,
 	};
 	if (truncated) headers["x-file-truncated"] = "1";
 
@@ -427,7 +444,7 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
 		return;
 	}
 
-	await stream(opts, res, target, Number.isFinite(limit) ? limit : Number.MAX_SAFE_INTEGER);
+	await stream(opts, res, target, Number.isFinite(limit) ? limit : Number.MAX_SAFE_INTEGER, kind === "html" ? stat.size : undefined);
 }
 
 /**
@@ -436,12 +453,14 @@ async function serve(opts: FileRouteOptions, req: IncomingMessage, res: ServerRe
  * The cap is enforced HERE as well as by the stat above, so a file that grows
  * under us cannot turn a 2 MB read into an unbounded one.
  */
-function stream(opts: FileRouteOptions, res: ServerResponse, target: Target, limit: number): Promise<void> {
+function stream(opts: FileRouteOptions, res: ServerResponse, target: Target, limit: number, expectedSize?: number): Promise<void> {
 	return new Promise((done) => {
 		const child = sshSpawn(target.alias, catScript(target.path));
 		let sent = 0;
 		let finished = false;
 		let stderr = "";
+		let eof = false;
+		const strict = expectedSize !== undefined;
 
 		const stall = () => setTimeout(() => finish("stalled"), STALL_TIMEOUT_MS);
 		let timer = stall();
@@ -449,13 +468,18 @@ function stream(opts: FileRouteOptions, res: ServerResponse, target: Target, lim
 		// One log line per served file, whichever way it ended. A read that was
 		// capped, stalled or abandoned looks exactly like a complete one from the
 		// phone's side, so the reason belongs somewhere it can be read later.
-		const finish = (why: string) => {
+		const finish = (why: string, complete = false) => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
 			child.kill("SIGKILL");
 			opts.log(`[file] ${target.host}:${target.path} ${sent} B (${why})${stderr.trim() ? ` ${stderr.trim()}` : ""}`);
-			res.end();
+			// A partial HTML document can still execute and look plausible. Only
+			// EOF, a successful ssh exit and the exact stat size permit rendering.
+			if (strict && !complete) {
+				if (res.headersSent) res.destroy();
+				else if (!res.destroyed) fail(res, 502, `HTML preview transfer failed: ${why}`);
+			} else res.end();
 			done();
 		};
 
@@ -463,20 +487,31 @@ function stream(opts: FileRouteOptions, res: ServerResponse, target: Target, lim
 			if (finished) return;
 			clearTimeout(timer);
 			timer = stall();
+			if (strict && (sent + chunk.length > limit || sent + chunk.length > expectedSize!)) {
+				finish("file grew during HTML preview transfer");
+				return;
+			}
 			const room = limit - sent;
 			const slice = chunk.length <= room ? chunk : chunk.subarray(0, room);
 			sent += slice.length;
 			if (slice.length > 0 && !res.write(slice)) child.stdout?.pause();
-			if (sent >= limit) finish("capped");
+			if (!strict && sent >= limit) finish("capped");
 		});
+		child.stdout?.on("end", () => { eof = true; });
 		res.on("drain", () => child.stdout?.resume());
 		child.stderr?.on("data", (chunk) => {
 			stderr = (stderr + chunk).slice(-2048);
 		});
 		child.on("error", (err) => finish(`ssh failed: ${err.message}`));
 		// A non-zero exit after the headers are out has no status left to carry
-		// it — the body is simply short, and the log is where the reason lands.
-		child.on("close", (code) => finish(code === 0 ? "complete" : `cat exited ${code}`));
+		// it. HTML must break the response so fetch cannot accept a partial page.
+		child.on("close", (code) => {
+			if (strict && code === 0 && (!eof || sent !== expectedSize)) {
+				finish(`incomplete HTML preview (${sent} of ${expectedSize} B)`);
+				return;
+			}
+			finish(code === 0 ? "complete" : `cat exited ${code}`, code === 0);
+		});
 		// The reader closed the tab, or the phone went into a tunnel. Nothing is
 		// waiting for these bytes, and `cat` on a login node should stop.
 		res.on("close", () => finish("client gone"));

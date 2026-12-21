@@ -17,7 +17,7 @@ import type { Server } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { bearerFromHeader, tokenMatches } from "./auth.js";
 import type { Presence } from "./presence.js";
-import type { ClientMessage, LoggedMessage, ServerMessage } from "./protocol.js";
+import type { ClientMessage, LoggedMessage, ServerMessage, SessionSummary } from "./protocol.js";
 import { collapseReplay } from "./session-log.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { WatchRegistry } from "./watches.js";
@@ -51,8 +51,12 @@ const PROMPT_MEMORY_MAX = 500;
 
 interface ClientState {
 	authed: boolean;
+	/** Wire contents and position of each row last sent to an opted-in socket. */
+	roster?: Map<string, number>;
 	/** Sessions this socket wants live updates for. */
 	attached: Set<string>;
+	/** An attach in progress owns delivery until its replay catches up. */
+	attaching: Map<string, symbol>;
 	alive: boolean;
 }
 
@@ -159,12 +163,13 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 	}
 
 	// Fan out logged messages to whoever is attached.
-	opts.registry.subscribe((sessionId, message) => {
+	const unsubscribeLog = opts.registry.subscribe((sessionId, message) => {
 		for (const [ws, state] of clients) {
-			if (!state.authed || !state.attached.has(sessionId)) continue;
+			if (!state.authed || !state.attached.has(sessionId) || state.attaching.has(sessionId)) continue;
 			sendTo(ws, message);
 		}
 	});
+	wss.on("close", () => unsubscribeLog?.());
 
 	/**
 	 * Push the roster to every authed client when it changes.
@@ -191,6 +196,12 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 		hostsTimer.unref?.();
 	};
 	const unsubscribeHosts = opts.registry.subscribeHosts?.(scheduleHosts);
+	function sendFullRoster(ws: WebSocket, state: ClientState, patches = state.roster !== undefined): void {
+		const sessions = opts.registry.list();
+		state.roster = patches ? rosterIndex(sessions) : undefined;
+		sendTo(ws, { type: "sessions", sessions });
+	}
+
 	let rosterPending = false;
 	const unsubscribeRoster = opts.registry.subscribeRoster(() => {
 		scheduleHosts();
@@ -198,11 +209,19 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 		rosterPending = true;
 		setTimeout(() => {
 			rosterPending = false;
-			// Built once, not per client: the list is identical for all of them.
+			const recipients = [...clients].filter(([, state]) => state.authed);
+			if (!recipients.length) return;
 			const sessions = opts.registry.list();
-			for (const [ws, state] of clients) {
-				if (!state.authed) continue;
-				sendTo(ws, { type: "sessions", sessions });
+			let next: Map<string, number> | undefined;
+			for (const [ws, state] of recipients) {
+				if (state.roster) {
+					next ??= rosterIndex(sessions);
+					const rows = rosterPatch(state.roster, next, sessions);
+					if (rows) sendTo(ws, { type: "sessions_patch", rows });
+					state.roster = next;
+				} else {
+					sendTo(ws, { type: "sessions", sessions });
+				}
 			}
 		}, 0).unref?.();
 	});
@@ -213,7 +232,7 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 	});
 
 	wss.on("connection", (ws, req) => {
-		const state: ClientState = { authed: false, attached: new Set(), alive: true };
+		const state: ClientState = { authed: false, attached: new Set(), attaching: new Map(), alive: true };
 		clients.set(ws, state);
 
 		// A header-supplied token lets a native client skip the round trip.
@@ -247,7 +266,9 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 				return;
 			}
 			void handle(ws, state, msg).catch((err) => {
-				sendTo(ws, { type: "error", message: (err as Error).message });
+				sendTo(ws, { type: "error", message: (err as Error).message, code:(err as Error & {code?:string}).code });
+				// The browser already shows the proposed title or archived state.
+				if (state.authed && (msg.type === "rename" || msg.type === "archive")) sendFullRoster(ws, state);
 			});
 		});
 
@@ -331,7 +352,11 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					sendWatches(ws, msg.requestId);
 				} catch (error) { sendTo(ws, { type: "error", requestId: msg.requestId, message: (error as Error).message }); }
 				return;
-			case "pi_accounts":
+			case "pi_account_select":
+                await opts.registry.selectPiAccount(msg.sessionId, msg.accountId, msg.model);
+                sendPiAccounts(ws); return;
+            case "pi_account_cancel": opts.registry.cancelPiAccountSwitch(msg.sessionId); return;
+            case "pi_accounts":
 				opts.piAccounts?.refresh();
 				sendPiAccounts(ws);
 				return;
@@ -367,11 +392,11 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 				return;
 
 			case "list":
-				sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+				sendFullRoster(ws, state, msg.rosterPatches === true);
 				return;
 
 			case "create": {
-				const session = await opts.registry.create({ host: msg.host, targetCluster: msg.targetCluster, cwd: msg.cwd, title: msg.title, agent: msg.agent, createdBy: "phone" });
+				const session = await opts.registry.create({ piAccountId: msg.piAccountId, host: msg.host, targetCluster: msg.targetCluster, cwd: msg.cwd, title: msg.title, agent: msg.agent, createdBy: "phone" });
 				state.attached.add(session.meta.sessionId);
 				opts.presence.attach(ws, session.meta.sessionId);
 				sendTo(ws, {
@@ -384,7 +409,7 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					agent: session.meta.agent,
 					history: session.meta.history,
 				});
-				sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+				sendFullRoster(ws, state);
 				return;
 			}
 
@@ -394,7 +419,7 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					sendTo(ws, { type: "codex_history_page", requestId: msg.requestId, host: msg.host, agent: msg.agent, ...page });
 				} catch (err) {
 					opts.log(`[ws] codex_history_list ${msg.host}: ${(err as Error).stack ?? String(err)}`);
-					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
@@ -406,14 +431,14 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					if (msg.sessionId) {
 						const session = opts.registry.get(msg.sessionId);
 						const history = session?.meta.history;
-						if (!session || !history || session.meta.host !== msg.host || history.threadId !== msg.threadId) {
+						if (!session || !history || (session.meta.host !== msg.host && session.meta.publicHost !== msg.host) || history.threadId !== msg.threadId) {
 							throw new Error("this session is not bound to that Codex history");
 						}
 						if (msg.agent && msg.agent !== session.meta.agent) throw new Error("history agent does not match this session");
 						agent = history.agent ?? session.meta.agent;
 						through = history.through;
 					}
-					const chunk = await opts.registry.codexHistoryRead(msg.host, msg.threadId, msg.before, through, agent);
+					const chunk = await opts.registry.codexHistoryRead(msg.host, msg.threadId, msg.before, through, agent, msg.source);
 					sendTo(ws, {
 						type: "codex_history_chunk",
 						requestId: msg.requestId,
@@ -423,7 +448,7 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					});
 				} catch (err) {
 					opts.log(`[ws] codex_history_read ${msg.host}: ${(err as Error).stack ?? String(err)}`);
-					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
@@ -440,14 +465,14 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					if (msg.sessionId) {
 						const session = opts.registry.get(msg.sessionId);
 						const history = session?.meta.history;
-						if (!session || !history || session.meta.host !== msg.host || history.threadId !== msg.threadId) {
+						if (!session || !history || (session.meta.host !== msg.host && session.meta.publicHost !== msg.host) || history.threadId !== msg.threadId) {
 							throw new Error("this session is not bound to that Codex history");
 						}
 						if (msg.agent && msg.agent !== session.meta.agent) throw new Error("history agent does not match this session");
 						agent = history.agent ?? session.meta.agent;
 						if (msg.through > history.through) throw new Error("Codex step range exceeds the adopted history boundary");
 					}
-					const entries = await opts.registry.codexHistorySteps(msg.host, msg.threadId, msg.from, msg.through, agent);
+					const entries = await opts.registry.codexHistorySteps(msg.host, msg.threadId, msg.from, msg.through, agent, msg.source);
 					sendTo(ws, {
 						type: "codex_history_steps",
 						requestId: msg.requestId,
@@ -459,14 +484,14 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					});
 				} catch (err) {
 					opts.log(`[ws] codex_history_steps_read ${msg.host}: ${(err as Error).stack ?? String(err)}`);
-					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
 
 			case "adopt_codex": {
 				try {
-					const { session } = await opts.registry.adoptCodex(msg.host, msg.threadId, msg.agent);
+					const { session } = await opts.registry.adoptCodex(msg.host, msg.threadId, msg.agent, msg.source);
 					state.attached.add(session.meta.sessionId);
 					sendTo(ws, {
 						type: "created",
@@ -477,10 +502,10 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 						agent: session.meta.agent,
 						history: session.meta.history,
 					});
-					sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+					sendFullRoster(ws, state);
 				} catch (err) {
 					opts.log(`[ws] adopt_codex ${msg.host}: ${(err as Error).stack ?? String(err)}`);
-					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
@@ -567,51 +592,73 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					return;
 				}
 				let since = Math.max(0, msg.since ?? 0);
-				// Subscribe BEFORE replaying: a message produced during the replay
-				// then arrives after it rather than vanishing into the gap.
 				state.attached.add(msg.sessionId);
 				opts.presence.attach(ws, msg.sessionId);
-				const tail = msg.tail === true && since === 0
-					? session.historyBefore(undefined, {
-							maxEntries: HISTORY_WINDOW_ENTRIES,
-							maxBytes: HISTORY_WINDOW_BYTES,
-						})
-					: undefined;
-				// Kept uncollapsed as well: `collapseReplay` drops entries, and what
-				// it drops must never be read as output that went missing.
-				const replayed = tail ? [] : await session.replay(since);
-				const missed = tail?.entries ?? collapseReplay(replayed);
-				if (tail?.before !== undefined) since = Math.max(0, tail.before - 1);
-				sendTo(ws, {
-					type: "attached",
-					sessionId: msg.sessionId,
-					since,
-					seq: session.seq,
-					// Process state and turn state are deliberately separate: a healthy
-					// RUNNING child is usually idle. The client uses this authoritative
-					// bit after replay so old agent_start rows cannot keep animating.
-					busy: opts.registry.isBusy(msg.sessionId),
-					// The client asked for something already evicted from the log.
-					// Read from the uncollapsed replay: a collapse also skips seqs,
-					// and must not be mistaken for output that was actually lost.
-					// A phone that closed mid-answer reconnects with its cursor on a
-					// superseded snapshot, and every entry collapse drops sits at the
-					// front of exactly that replay — read here, it reported a hole in
-					// a transcript the hub had just handed over whole.
-					gap: tail ? false : since > 0 && replayed.length > 0 && (replayed[0]?.seq ?? 0) > since + 1,
-					before: tail?.before,
-					hasOlder: tail?.hasOlder,
-					trimmed: tail?.trimmed,
-				});
-				for (const entry of missed) sendTo(ws, entry);
+				const token = Symbol();
+				state.attaching.set(msg.sessionId, token);
+				const current = () => state.attaching.get(msg.sessionId) === token && ws.readyState === WebSocket.OPEN;
+				try {
+					let through = session.seq;
+					const busy = opts.registry.isBusy(msg.sessionId);
+					const tail = msg.tail === true && since === 0
+						? session.historyBefore(undefined, {
+								maxEntries: HISTORY_WINDOW_ENTRIES,
+								maxBytes: HISTORY_WINDOW_BYTES,
+							})
+						: undefined;
+					// Kept uncollapsed as well: `collapseReplay` drops entries, and what
+					// it drops must never be read as output that went missing.
+					const replayed = tail ? [] : await session.replay(since);
+					if (!current()) return;
+					const missed = tail?.entries ?? collapseReplay(replayed);
+					if (tail?.before !== undefined) since = Math.max(0, tail.before - 1);
+					sendTo(ws, {
+						type: "attached",
+						sessionId: msg.sessionId,
+						since,
+						seq: through,
+						// Process state and turn state are deliberately separate: a healthy
+						// RUNNING child is usually idle. The client uses this authoritative
+						// bit after replay so old agent_start rows cannot keep animating.
+						busy,
+						// The client asked for something already evicted from the log.
+						// Read from the uncollapsed replay: a collapse also skips seqs,
+						// and must not be mistaken for output that was actually lost.
+						// A phone that closed mid-answer reconnects with its cursor on a
+						// superseded snapshot, and every entry collapse drops sits at the
+						// front of exactly that replay — read here, it reported a hole in
+						// a transcript the hub had just handed over whole.
+						gap: tail ? false : since > 0 && replayed.length > 0 && (replayed[0]?.seq ?? 0) > since + 1,
+						before: tail?.before,
+						hasOlder: tail?.hasOlder,
+						trimmed: tail?.trimmed,
+					});
+					for (const entry of missed) sendTo(ws, entry);
+					// A live event sent during the disk read would advance the phone's
+					// cursor past the entire replay. Read those arrivals from the log
+					// before enabling fan-out, without a separate per-socket backlog.
+					while (session.seq > through) {
+						const after = through;
+						through = session.seq;
+						const arrivals = await session.replay(after);
+						if (!current()) return;
+						for (const entry of collapseReplay(arrivals)) sendTo(ws, entry);
+					}
+				} finally {
+					if (state.attaching.get(msg.sessionId) === token) state.attaching.delete(msg.sessionId);
+				}
+				// Recovery clients must be able to subscribe to maintenance
+				// progress and retry/cancel without reopening the fenced adapter.
+				if (session.meta.native?.handoff) return;
 				// Bring the host back up in the background if it drifted away.
-				void opts.registry.ensureAttached(msg.sessionId).catch((err) => {
-					sendTo(ws, { type: "error", sessionId: msg.sessionId, message: (err as Error).message });
+				void opts.registry.ensureAttached(msg.sessionId, {probeOnly:true}).catch((err) => {
+					sendTo(ws, { type: "error", sessionId: msg.sessionId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				});
 				return;
 			}
 
 			case "detach":
+				state.attaching.delete(msg.sessionId);
 				state.attached.delete(msg.sessionId);
 				opts.presence.detach(ws, msg.sessionId);
 				return;
@@ -633,40 +680,53 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 					const accepted = await (known?.result ??
 						(key === undefined
 							? opts.registry.prompt(msg.sessionId, msg.message)
-							: rememberPrompt(key, opts.registry.prompt(msg.sessionId, msg.message))));
+							: rememberPrompt(key, opts.registry.prompt(msg.sessionId, msg.message, { requestId: msg.requestId }))));
 					sendTo(ws, { type: "prompt_accepted", requestId: msg.requestId, sessionId: msg.sessionId, seq: accepted.seq });
 				} catch (err) {
-					sendTo(ws, { type: "error", requestId: msg.requestId, sessionId: msg.sessionId, message: (err as Error).message });
+					sendTo(ws, { type: "error", requestId: msg.requestId, sessionId: msg.sessionId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
 
-			case "abort":
-				await opts.registry.abort(msg.sessionId);
+            case "native_handoff":
+                try { await opts.registry.nativeHandoff(msg.sessionId,msg.action); }
+                catch(err) {sendTo(ws,{type:"error",requestId:msg.requestId,sessionId:msg.sessionId,message:(err as Error).message});}
+                return;
+			case "native_reply":
+                try {await opts.registry.nativeReply(msg.sessionId,msg.requestId,msg.result,msg.generation,msg.turnId);}
+                catch(err) {sendTo(ws,{type:"error",requestId:String(msg.requestId),sessionId:msg.sessionId,message:(err as Error).message,code:(err as Error & {code?:string}).code});}
+                return;
+            case "native_action":
+                try {await opts.registry.nativeAction(msg.sessionId,msg.action,msg.event,msg.requestId);}
+                catch(err) {sendTo(ws,{type:"error",requestId:msg.requestId,sessionId:msg.sessionId,message:(err as Error).message,code:(err as Error & {code?:string}).code});}
+                return;
+            case "abort":
+                try { await opts.registry.abort(msg.sessionId); }
+                catch(err) {sendTo(ws,{type:"error",sessionId:msg.sessionId,message:(err as Error).message,code:(err as Error & {code?:string}).code});}
 				return;
 
 			case "rename":
 				opts.registry.rename(msg.sessionId, msg.title);
-				sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+				sendFullRoster(ws, state);
 				return;
 
 			case "archive":
 				await opts.registry.archive(msg.sessionId);
-				sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+				sendFullRoster(ws, state);
 				return;
 
 			case "resume":
 				try {
 					await opts.registry.resume(msg.sessionId);
-					sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+					sendFullRoster(ws, state);
 				} catch (err) {
-					sendTo(ws, { type: "error", sessionId: msg.sessionId, message: (err as Error).message });
+					sendTo(ws, { type: "error", sessionId: msg.sessionId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 
 			case "close":
 				await opts.registry.close(msg.sessionId);
-				sendTo(ws, { type: "sessions", sessions: opts.registry.list() });
+				sendFullRoster(ws, state);
 				return;
 
 			// The model list belongs to the agent, so both of these are round
@@ -677,9 +737,11 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 			// session and an untagged error would land in the wrong place.
 			case "models": {
 				try {
-					sendTo(ws, { type: "models", ...(await opts.registry.models(msg.sessionId, msg.refresh)), requestId: msg.requestId });
+					sendTo(ws, { type: "models", ...(await opts.registry.models(msg.sessionId, msg.refresh, (snapshot) => {
+						sendTo(ws, { type: "models", ...snapshot, requestId: msg.requestId });
+					})), requestId: msg.requestId });
 				} catch (err) {
-					sendTo(ws, { type: "error", sessionId: msg.sessionId, requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", sessionId: msg.sessionId, requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
@@ -688,7 +750,7 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 				try {
 					sendTo(ws, { type: "models", ...(await opts.registry.setModel(msg.sessionId, msg.model, msg.forNewSessions)), requestId: msg.requestId });
 				} catch (err) {
-					sendTo(ws, { type: "error", sessionId: msg.sessionId, requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", sessionId: msg.sessionId, requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
@@ -697,7 +759,7 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 				try {
 					sendTo(ws, { type: "models", ...(await opts.registry.setReasoning(msg.sessionId, msg.level, msg.forNewSessions)), requestId: msg.requestId });
 				} catch (err) {
-					sendTo(ws, { type: "error", sessionId: msg.sessionId, requestId: msg.requestId, message: (err as Error).message });
+					sendTo(ws, { type: "error", sessionId: msg.sessionId, requestId: msg.requestId, message: (err as Error).message, code:(err as Error & {code?:string}).code });
 				}
 				return;
 			}
@@ -708,6 +770,29 @@ export function attachWebSocket(opts: WsOptions): WebSocketServer {
 	}
 
 	return wss;
+}
+
+// Include the complete wire value: native metadata can change in place without
+// changing the session sequence. Each row includes its unique session ID.
+function rosterIndex(sessions: SessionSummary[]): Map<string, number> {
+	return new Map(sessions.map((session, index) => [JSON.stringify(session), index]));
+}
+
+function rosterPatch(previous: Map<string, number>, next: Map<string, number>, sessions: SessionSummary[]) {
+	const rows: Array<SessionSummary | [start: number, count: number]> = [];
+	let changed = previous.size !== next.size;
+	for (const [value, index] of next) {
+		const oldIndex = previous.get(value);
+		if (oldIndex !== index) changed = true;
+		if (oldIndex === undefined) {
+			rows.push(sessions[index]!);
+			continue;
+		}
+		const last = rows.at(-1);
+		if (Array.isArray(last) && last[0] + last[1] === oldIndex) last[1]++;
+		else rows.push([oldIndex, 1]);
+	}
+	return changed ? rows : undefined;
 }
 
 function sendTo(ws: WebSocket, message: ServerMessage | LoggedMessage): void {

@@ -16,6 +16,7 @@ New words? See the [glossary](glossary.md#for-developers).
 - [An example](#an-example)
 - [Turning it on](#turning-it-on)
 - [The tools](#the-tools)
+- [Automatic session names](#automatic-session-names)
 - [Tasks, and what "done" means](#tasks-and-what-done-means)
 - [Waiting is a watch, not a held turn](#waiting-is-a-watch-not-a-held-turn)
 - [Limits](#limits)
@@ -68,8 +69,52 @@ agent looks for extensions — for Pi, `~/.pi/agent/extensions/`. The tools do
 nothing unless the hub switches them on, so installing the file changes nothing
 until you enable this feature.
 
-**Codex sessions** receive the same connection details, but they don't use
-them: the tools are a Pi extension.
+**Codex sessions** receive the same connection details. Native session tools
+are a Pi extension; the Codex adapter can use the HTTP control endpoint for
+session naming when its shell environment permits it.
+
+## Automatic session names
+
+The first user prompt provides an immediate provisional title. With agent
+control enabled and the current extension installed, Pi/Atom is asked once
+during its normal turn to suggest a specific, short task title in the user's
+language. The same model and authentication already running the task do this:
+there is no extra API key, naming service, or separate model request.
+
+The Codex shim supplies equivalent optional instructions during its first turn,
+using a shell call to the same endpoint. If its sandbox blocks that connection,
+its shell filters the control credentials, or an agent does not support naming,
+the provisional title stays. Naming must never require relaxing sandbox or
+credential settings. Other adapters can implement the same contract:
+
+- `session_hello` returns `needsTitle` (older hubs omit it).
+- `POST /control` with the existing session bearer token and
+  `{"op":"session_set_title","title":"Diamond NEP convergence analysis"}`
+  suggests a title for **the caller only**; there is no target-session parameter.
+- The hub returns `{ok: true, op: "session_set_title", title, updated}`.
+  `updated: false` means the current name is protected; do not retry.
+
+Titles are normalized to one line and capped at 60 characters. One suggestion
+may replace a provisional title. Manual renames (including choosing the same
+text), explicit parent-supplied titles, and accepted generated titles are
+protected and remain so after restart. Existing titles without recorded
+provenance are also protected: the hub cannot reliably distinguish an old
+manual name from an old prompt excerpt. There is no bulk renaming of history.
+
+A title update only changes metadata and refreshes the session list. It does
+not append a transcript event, change activity/unread timestamps, wake an agent,
+resume an archived session, or extend an allocation. The agent's normal tool
+call can still appear in its current conversation.
+
+For upgrades, install the hub changes and updated extension/shim using the
+usual deployment steps. `scripts/sync-workflow-extensions.py` updates local
+and remote hosts, including Pi-family extension directories inferred from
+configured `history_dirs` such as `~/.mybuild/agent/sessions`, and the bundled
+Codex shim and model catalog in `~/.agent-remote/bin`. For a custom extension
+location, pass `--agent-config-dir` for each directory; custom shim paths need
+to be deployed separately. Use `--dry-run` to inspect the targets.
+Already-running agents load the new adapter on their
+next process start; this feature does not force them to restart.
 
 ## The tools
 
@@ -77,6 +122,7 @@ These are the tools the agent gets.
 
 | Tool | What it does | Takes → returns |
 |---|---|---|
+| `session_set_title` | Suggests one concise title for the caller's own session. Explicit names stay protected. | `{title}` → `{title, updated}` |
 | `session_start` | Starts a new session and sends it `task` as its first message. Returns right away; the machine comes up in the background, exactly as for a session you start. **By default the hub also watches the new session and wakes the caller when it finishes** — `watch: false` turns that off. | `{task, host?, cwd?, agent?, title?, model?, effort?, effortReason?, watch?}` → `{sessionId, agent, model?, effort?, watchId?}` |
 | `session_say` | Sends a follow-up message to a session **the caller started**, the same way the app does. If that session is mid-answer, the message steers the answer instead of waiting behind it. Gives the same conversation another task, and watches it again. | `{sessionId, message}` |
 | `session_read` | Reads a session's transcript **as a short text summary, never the raw event stream**. Pass the returned `seq` back as `since` to continue where you stopped. | `{sessionId, since?, limit?}` → `{seq, entries, state, streaming}` |

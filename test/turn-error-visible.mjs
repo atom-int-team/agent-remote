@@ -77,5 +77,111 @@ console.log("A FAILED TURN IS VISIBLE");
   check("an unexplained failure is still shown", Boolean(notice?.text), notice?.text);
 }
 
+// ── one failure, one row ─────────────────────────────────────────────────────
+//
+// Pi says each failure twice: the failed message carries it, and the retry
+// event that follows repeats it. The incident: a subscription token expired on
+// a cluster, the first call's socket closed, the retry was refused — and the
+// phone showed four red rows, two of them the same 200-asterisk masked key,
+// which pushed the transcript sideways. Exactly that event sequence:
+console.log("\nONE FAILURE, ONE ROW");
+const SOCKET = "WebSocket closed 1011";
+const KEY = `Incorrect API key provided: sk-svcac${"*".repeat(200)}. You can find your API key at https://platform.openai.com/account/api-keys.`;
+const call = (t, errorMessage) => {
+  t.apply({ type: "agent_start" });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } });
+  t.apply({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage } });
+  t.apply({ type: "agent_end" });
+};
+const notices = (t) => t.items.filter((i) => i.kind === "notice");
+{
+  const t = new Transcript();
+  t.apply({ type: "user_message", text: "What is the current progress?" });
+  call(t, SOCKET);
+  t.apply({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: SOCKET });
+  call(t, KEY);
+  t.apply({ type: "auto_retry_end", success: false, attempt: 1, finalError: KEY });
+
+  const rows = notices(t);
+  check("two rows, one per distinct error", rows.length === 2, rows.map((n) => `${n.level}: ${n.text.slice(0, 60)}`).join(" | "));
+  check("the first call's failure became the retry line",
+    rows[0]?.level === "warn" && rows[0]?.text === `Call failed: ${SOCKET} — retrying (attempt 1/3)`, rows[0]?.text);
+  check("the refusal says Pi gave up, once", rows[1]?.level === "error" && rows[1]?.text === `Gave up after 1 retry: ${KEY}`, rows[1]?.text.slice(0, 60));
+}
+
+// Exhausting the budget counts retries in the plural.
+{
+  const t = new Transcript();
+  call(t, "overloaded");
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    t.apply({ type: "auto_retry_start", attempt, maxAttempts: 3, errorMessage: "overloaded" });
+    call(t, "overloaded");
+  }
+  t.apply({ type: "auto_retry_end", success: false, attempt: 3, finalError: "overloaded" });
+  const rows = notices(t);
+  check("every retry is a warning, then one error", rows.map((n) => n.level).join(",") === "warn,warn,warn,error", rows.map((n) => n.level).join(","));
+  check("and it counts retries", rows[3]?.text === "Gave up after 3 retries: overloaded", rows[3]?.text);
+}
+
+// A retry event only folds into the row that said the same thing. One whose
+// failed message carried words (so no row was drawn) still gets its own.
+{
+  const t = new Transcript();
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } });
+  t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "error", errorMessage: SOCKET } });
+  t.apply({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: SOCKET });
+  const rows = notices(t);
+  check("a retry with no error row above it still shows", rows.length === 1 && rows[0].level === "warn", rows.map((n) => n.text).join(" | "));
+}
+{
+  const t = new Transcript();
+  call(t, SOCKET);
+  t.apply({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: SOCKET });
+  t.apply({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" });
+  const rows = notices(t);
+  check("a cancelled retry keeps its retry line and adds the outcome",
+    rows.map((n) => n.level).join(",") === "warn,error", rows.map((n) => n.text).join(" | "));
+}
+
+// ── what the phone draws ─────────────────────────────────────────────────────
+//
+// Just enough DOM for render(): the rows are what is being checked.
+class El {
+  constructor() { this.children = []; this.dataset = {}; this.className = ""; this.innerHTML = ""; this.parentNode = null; }
+  querySelectorAll() { return []; }
+  get firstChild() { return this.children[0] ?? null; }
+  get nextSibling() { const p = this.parentNode; return p ? p.children[p.children.indexOf(this) + 1] ?? null : null; }
+  appendChild(child) { return this.insertBefore(child, null); }
+  insertBefore(child, ref) {
+    if (child.parentNode) child.parentNode.children.splice(child.parentNode.children.indexOf(child), 1);
+    child.parentNode = this;
+    const at = ref ? this.children.indexOf(ref) : -1;
+    if (at < 0) this.children.push(child); else this.children.splice(at, 0, child);
+    return child;
+  }
+  remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
+  addEventListener() {}
+}
+globalThis.document = { compatMode: "CSS1Compat", createElement: () => new El() };
+const viewOut = join(mkdtempSync(join(tmpdir(), "view-")), "view.mjs");
+await build({ entryPoints: ["packages/client/src/render/view.ts"], outfile: viewOut, format: "esm", bundle: true, logLevel: "silent" });
+const { TranscriptView } = await import(viewOut);
+{
+  const container = new El();
+  const view = new TranscriptView(container);
+  const t = new Transcript();
+  call(t, KEY);
+  view.render(t.items);
+  const row = () => container.children.find((el) => el.className.includes("item-notice"));
+  check("a masked key is drawn short", row()?.innerHTML.includes("sk-svcac****. You can"), row()?.innerHTML.slice(0, 80));
+  check("and the words around it survive", row()?.innerHTML.includes("platform.openai.com/account/api-keys"), row()?.innerHTML.slice(-80));
+
+  // The retry rewrites the row in place: the phone must repaint it, colour too.
+  t.apply({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: KEY });
+  view.render(t.items);
+  check("a rewritten row is repainted", row()?.innerHTML.startsWith("Call failed:"), row()?.innerHTML.slice(0, 40));
+  check("in its new colour", row()?.className.includes("notice-warn"), row()?.className);
+}
+
 console.log(failures ? `\n${failures} check(s) failed` : "\nall checks passed");
 process.exit(failures ? 1 : 0);

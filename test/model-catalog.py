@@ -39,7 +39,7 @@ for line in sys.stdin:
         self.temp.cleanup()
 
     def test_all_pages_and_native_capabilities(self):
-        result = catalog.discover(str(self.binary))
+        result, _ = catalog.discover(str(self.binary))
         self.assertEqual([m["id"] for m in result], ["gpt-6-astra"])
         self.assertEqual(result[0]["name"], "GPT-6 Astra")
         self.assertEqual(result[0]["reasoningLevels"], ["low", "medium", "max", "ultra"])
@@ -61,8 +61,45 @@ for line in sys.stdin:
             self.assertEqual(discover.call_count, 2)
             self.assertEqual(next((self.root / "cache").glob("*.json")).stat().st_mode & 0o777, 0o600)
 
+    def test_batch_discovery_uses_existing_allocation_and_does_not_nest_steps(self):
+        srun = self.root / "srun"
+        srun.write_text('''#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1:-2] == ["--jobid=123", "--overlap", "-N1", "-n1", "-c1", "--nodelist=node01"]
+open(__file__ + ".called", "a").write("x")
+os.execv(sys.argv[-2], sys.argv[-2:])
+''')
+        srun.chmod(0o755)
+        env = {"PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+               "SLURM_JOB_ID": "123", "SLURMD_NODENAME": "node01",
+               "SLURM_STEP_ID": "", "SLURM_STEPID": ""}
+        with patch.dict(os.environ, env):
+            self.assertEqual(catalog.discover(str(self.binary))[0][0]["id"], "gpt-6-astra")
+            with patch.dict(os.environ, {"SLURM_STEP_ID": "0"}):
+                self.assertEqual(catalog.discover(str(self.binary))[0][0]["id"], "gpt-6-astra")
+        self.assertEqual((self.root / "srun.called").read_text(), "x")
+
+    def test_wrapper_home_owns_window_and_cache_identity(self):
+        node = self.root / "node"
+        node.mkdir()
+        model = {"slug": "gpt-6-astra", "context_window": 272000, "max_context_window": 872000}
+        (node / "models_cache.json").write_text(json.dumps({"models": [model]}))
+        (self.root / "models_cache.json").write_text(json.dumps({"models": [dict(model, context_window=128000)]}))
+        self.binary.write_text(self.binary.read_text().replace('method == "initialize": result = {}',
+            'method == "initialize": result = {"codexHome": %r}' % str(node)))
+        cache = self.root / "cache"
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+            result = catalog.catalog(str(self.binary), cache_dir=cache)
+            self.assertEqual(result["models"][0]["contextWindow"], 272000)
+            self.assertEqual(catalog.catalog(str(self.binary), cache_dir=cache)["catalog"]["source"], "cache")
+            (node / "auth.json").write_text('{"account_id": "other"}')
+            with patch.object(catalog, "discover", side_effect=TimeoutError("offline")):
+                self.assertEqual(catalog.catalog(str(self.binary), cache_dir=cache)["models"], [])
+            (node / "models_cache.json").unlink()
+            self.assertIsNone(catalog.catalog(str(self.binary), cache_dir=cache)["models"][0]["contextWindow"])
+
     def test_empty_discovery_is_not_replaced_with_old_models(self):
-        with patch.object(catalog, "discover", return_value=[]):
+        with patch.object(catalog, "discover", return_value=([], self.root)):
             result = catalog.catalog(str(self.binary), cache_dir=self.root / "cache")
         self.assertEqual(result["models"], [])
         self.assertFalse(result["catalog"]["stale"])
@@ -92,7 +129,7 @@ for line in sys.stdin:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         shim = module.Shim(SimpleNamespace(thread=None, model="gpt-5.5", reasoning="high", codex=str(self.binary)))
-        shim.catalog_data = {"models": catalog.discover(str(self.binary))}
+        shim.catalog_data = {"models": catalog.discover(str(self.binary))[0]}
         with patch.object(module, "emit") as emit:
             shim.set_model({"id": "bad", "modelId": "gpt-6-astra", "reasoning": "minimal"})
             self.assertFalse(emit.call_args.args[0]["success"])

@@ -186,8 +186,10 @@ export class SlurmRunner implements HostRunner {
 			// tunnel cannot bind them, and ExitOnForwardFailure=yes kills it
 			// outright. Give up the overlap rather than the handover — a brief gap
 			// is recoverable, a dead tunnel on every attempt is not.
-			if (handoverNeedsGap(previousNode, endpoint.node, this.deps)) {
-				this.deps.log(`[${this.config.name}] replacement landed on ${endpoint.node} again — closing the old tunnel first`);
+			// Reverse transport shares login-node listeners on every handover;
+			// its compute-side listeners are isolated by the runner itself.
+			if (handoverNeedsGap(previousNode, endpoint.node, this.deps, this.config.transport)) {
+				this.deps.log(`[${this.config.name}] handover shares service listeners — closing the old tunnel first`);
 				previousTunnel?.close();
 				previousTunnel = undefined;
 			}
@@ -264,8 +266,8 @@ export class SlurmRunner implements HostRunner {
 			// The compute node cannot reach the hub either, so hub services are
 			// relayed in two legs: this -R publishes them on the LOGIN node's
 			// loopback, and the job's own ssh -L (runner.py, --relay-*-port) carries
-			// them from there to the node. Both legs use the same port number, so
-			// the child's 127.0.0.1:<port> is the same wherever it runs.
+			// them to per-runner ports on the node. The runner rewrites the child's
+			// injected service URLs and retains those ports across reconnects.
 			forwards.push(...egressForwards(this.deps));
 			const tunnel = await openTunnel({ target: sshAlias, forwards, onExit });
 			return { tunnel, localPort };
@@ -306,13 +308,15 @@ export class SlurmRunner implements HostRunner {
 
 		// Write via a heredoc rather than scp: one round trip, and it works when
 		// the hub has no scp (or a restricted-command key that only allows ssh).
+		// Stop on write errors (e.g. disk quota exceeded): chmod can succeed on
+		// the empty file left behind and otherwise hide the real failure.
 		const write = await sshExec(
 			this.config.sshAlias,
-			`mkdir -p $HOME/.agent-remote/logs && cat > ${remotePath} <<'AGENT_REMOTE_EOF'\n${script}\nAGENT_REMOTE_EOF\nchmod +x ${remotePath} && echo written`,
+			`set -e\nmkdir -p $HOME/.agent-remote/logs\ncat > ${remotePath} <<'AGENT_REMOTE_EOF'\n${script}\nAGENT_REMOTE_EOF\ntest -s ${remotePath}\nchmod +x ${remotePath}\necho written`,
 			60_000,
 		);
 		if (write.code !== 0 || !write.stdout.includes("written")) {
-			throw new Error(`could not write the job script to ${this.config.sshAlias}: ${write.stderr.trim()}`);
+			throw new Error(`could not write the job script to ${this.config.sshAlias}: ${write.stderr.trim() || `exit ${write.code}; script was not confirmed written`}`);
 		}
 
 		// $HOME is expanded by the remote shell here; inside the script's #SBATCH
@@ -353,11 +357,11 @@ export class SlurmRunner implements HostRunner {
 			const row = jobById(await this.jobRows(user), jobId);
 			if (!row) {
 				const why = await this.whyGone(jobId);
-				throw new Error(`allocation ${jobId} left the queue before running${why ? ` (${why})` : ""}`);
+				throw await this.allocationEnded(jobId, why);
 			}
 			if (row.state === "RUNNING" && row.node) return row;
-			if (["FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "BOOT_FAIL"].includes(row.state)) {
-				throw new Error(`allocation ${row.jobId} ended in state ${row.state}`);
+			if (["COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "BOOT_FAIL"].includes(row.state)) {
+				throw await this.allocationEnded(row.jobId, row.state);
 			}
 			if (row.reason && row.reason !== lastReason) {
 				lastReason = row.reason;
@@ -378,7 +382,15 @@ export class SlurmRunner implements HostRunner {
 		return res.stdout.trim();
 	}
 
-	private async jobLog(jobId: string, lines = 25): Promise<string> {
+	private async allocationEnded(jobId: string, why: string): Promise<Error> {
+		// A runner can start and exit between two queue polls. Include its own
+		// job log instead of claiming it never ran (or showing another runner's log).
+		const log = await this.jobLog(jobId, 25, false);
+		return new Error(`allocation ${jobId} ended while waiting for runner readiness${why ? ` (${why})` : ""}` +
+			(log ? `\n--- job ${jobId} log ---\n${log}` : ""));
+	}
+
+	private async jobLog(jobId: string, lines = 25, fallback = true): Promise<string> {
 		// jobId comes from sbatch --parsable and is validated as digits, so it is
 		// safe to interpolate into the path.
 		const res = await sshExec(
@@ -386,7 +398,7 @@ export class SlurmRunner implements HostRunner {
 			`tail -n ${lines} $HOME/.agent-remote/logs/job-${jobId}.log 2>/dev/null || true`,
 			30_000,
 		);
-		return res.stdout.trim() || (await tailRunnerLog(this.config.sshAlias, lines));
+		return res.stdout.trim() || (fallback ? await tailRunnerLog(this.config.sshAlias, lines) : "");
 	}
 
 	/**

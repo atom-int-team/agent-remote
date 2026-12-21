@@ -24,7 +24,8 @@ export async function readEndpoint(alias: string, path: string): Promise<RunnerE
 	if (!text) return undefined;
 	try {
 		const parsed = JSON.parse(text) as RunnerEndpoint;
-		if (typeof parsed.port !== "number" || !parsed.node) return undefined;
+		if (!parsed.node || (typeof parsed.port !== "number" && typeof parsed.socketPath !== "string")) return undefined;
+		if (parsed.socketPath !== undefined && (!parsed.socketPath.startsWith("/") || /[\r\n\0:]/.test(parsed.socketPath))) return undefined;
 		return parsed;
 	} catch {
 		return undefined;

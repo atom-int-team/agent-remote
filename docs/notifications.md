@@ -14,7 +14,7 @@ hours. Keeping the agent busy all that time just to wait would be wasteful. So
 the agent creates a watch and goes idle; when the job finishes, the hub wakes
 the agent up and it carries on.
 
-**Both are turned off by default.**
+**Notifications are available by default; each device must opt in. Watches are off by default.**
 
 New words? See the [glossary](glossary.md#the-app-and-notifications).
 
@@ -26,7 +26,7 @@ New words? See the [glossary](glossary.md#the-app-and-notifications).
 
 ## Turning notifications on
 
-Add this to `~/.agent-remote/config.toml`:
+Notifications need no configuration by default. To customize them in `~/.agent-remote/config.toml`:
 
 ```toml
 [notify]
@@ -182,7 +182,19 @@ a new turn. That's a **wake-up**.
 - **Wake-ups aren't lost.** They're saved before the watch is marked as fired,
   grouped per recipient, and delivered when the agent is idle. If delivery fails,
   or the hourly limit is reached, they wait in a queue — which survives a hub
-  restart.
+  restart. This holds for agents started by other agents too: one whose cluster
+  can't be reached keeps its wake-up and stays "waiting", rather than being
+  marked failed.
+- **A failed delivery is retried more and more slowly** — after 30 seconds,
+  then a minute, doubling up to every 30 minutes — and one unreachable agent
+  doesn't hold up the others. After three failures in a row you get one
+  notification that the agent **cannot be woken**, with the reason, and another
+  once it has been. Retry deadlines and alert state survive restarts for both
+  top-level sessions and delegated children. A queued wake-up prevents automatic
+  child archival until delivery succeeds.
+- **"Cannot be checked" is dropped if the watch recovers first.** It usually
+  failed for the same reason the agent couldn't be reached, so by the time it
+  could arrive it would be out of date.
 - **"Delivered" means the agent accepted the message, not that it finished the
   work.** So whatever an agent does after waking up should be safe to repeat.
 - **A wake-up never looks like you wrote it.** In the chat it appears as its own

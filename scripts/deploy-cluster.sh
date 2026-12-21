@@ -8,6 +8,8 @@
 # place.
 #
 # Options:
+#   --runner-only        update and validate runner.py only; leave agents,
+#                        extensions and relay credentials unchanged
 #   --partition <name>   partition for the compute-node verification job
 #   --cpus <n>, --mem <size>, --account <name>
 #                        resources for that job, where the site requires them,
@@ -18,6 +20,10 @@
 #                        instead of autodetecting
 #   --codex <path>       use this codex binary on the cluster instead of autodetecting
 #   --no-codex           neither look for Codex nor verify it
+#   --with-mcodex        install development-gated native daemon helpers too;
+#                        does not change mcodex launchers or enable phone access
+#   --mcodex-python <path>
+#                        Python >=3.9 for those helpers (default: python3)
 #   --install-agent      install Pi into ~/.agent-remote/pi on the cluster, with a
 #                        private Node there when the cluster's is too old
 #   --pi-version <v>     the Pi release --install-agent installs (default: 0.85.1)
@@ -51,6 +57,8 @@ HOST=""
 AGENT_PATH=""
 CODEX=""
 WITH_CODEX=1
+WITH_MCODEX=0
+MCODEX_PYTHON=python3
 PARTITION=""
 CPUS=""
 MEM=""
@@ -64,6 +72,7 @@ AGENT_DIRS=()
 REVERSE=0
 RELAY_KEY='$HOME/.ssh/id_mobile_agent_relay'
 DRY_RUN=0
+RUNNER_ONLY=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -76,6 +85,8 @@ while [[ $# -gt 0 ]]; do
 		--account)       ACCOUNT="$2"; shift 2 ;;
 		--job-name)      JOB_NAME="$2"; shift 2 ;;
 		--no-codex)      WITH_CODEX=0; shift ;;
+		--with-mcodex)   WITH_MCODEX=1; shift ;;
+		--mcodex-python) MCODEX_PYTHON="$2"; shift 2 ;;
 		--install-agent) INSTALL_AGENT=1; shift ;;
 		--pi-version)    PI_VERSION="$2"; shift 2 ;;
 		--from)          FROM_DIR="$2"; INSTALL_AGENT=1; shift 2 ;;
@@ -87,6 +98,7 @@ while [[ $# -gt 0 ]]; do
 		--no-models)     shift ;;
 		--agent-config-dir) AGENT_DIRS+=("$2"); shift 2 ;;
 		--dry-run)       DRY_RUN=1; shift ;;
+		--runner-only)   RUNNER_ONLY=1; shift ;;
 		-h|--help)       awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
 		*)
 			if [[ -z "$HOST" ]]; then HOST="$1"; shift
@@ -107,6 +119,7 @@ refuse() { echo "$1" >&2; exit 2; }
 [[ -z "$MEM" || "$MEM" =~ ^[1-9][0-9]*[KMGT]?$ ]] || refuse "--mem takes a Slurm size such as 1G or 2048M (got \"$MEM\")"
 [[ -z "$ACCOUNT" || "$ACCOUNT" =~ ^[A-Za-z0-9._-]+$ ]] || refuse "--account takes letters, digits, dot, dash and underscore (got \"$ACCOUNT\")"
 [[ "$JOB_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || refuse "--job-name takes letters, digits, dot, dash and underscore (got \"$JOB_NAME\")"
+[[ "$MCODEX_PYTHON" =~ ^[A-Za-z0-9_./+-]+$ ]] || refuse "--mcodex-python takes a simple executable path"
 for DIR in "${AGENT_DIRS[@]}"; do
 	[[ "$DIR" =~ ^\.[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || refuse "--agent-config-dir takes a dot-directory name in \$HOME, such as .pi (got \"$DIR\")"
 done
@@ -220,6 +233,20 @@ fi
 # ── 1. runner.py ──────────────────────────────────────────────────────────────
 step "1. runner.py"
 run_remote 'mkdir -p $HOME/.agent-remote/bin $HOME/.agent-remote/logs' >/dev/null
+# Validate a temporary upload before atomically replacing the installed runner.
+# Existing allocations keep their loaded code; new jobs see a complete file.
+if [[ "$RUNNER_ONLY" -eq 1 ]]; then
+	TEMP_RUNNER=".agent-remote/bin/runner.py.deploy-$$"
+	if ! copy "$REPO_ROOT/cluster/runner.py" "$TEMP_RUNNER" ||
+		! run_remote "python3 -c \"import ast;ast.parse(open('$TEMP_RUNNER','rb').read())\" && chmod 755 '$TEMP_RUNNER' && mv -f '$TEMP_RUNNER' .agent-remote/bin/runner.py"; then
+		run_remote "rm -f '$TEMP_RUNNER'" >/dev/null
+		bad "runner-only deployment failed; installed runner was not replaced"
+		exit 1
+	fi
+	ok "runner-only deployment complete; running allocations are unchanged"
+	exit 0
+fi
+
 if copy "$REPO_ROOT/cluster/runner.py" '.agent-remote/bin/runner.py'; then
 	run_remote 'chmod +x $HOME/.agent-remote/bin/runner.py' >/dev/null
 	ok "installed ~/.agent-remote/bin/runner.py"
@@ -271,6 +298,26 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
 		bad "no usable python3 on $HOST: $PYV"
 		exit 1
 	fi
+fi
+
+# Native helpers use a separately selected interpreter; legacy Python 3.6
+# hosts must continue to install without opting in to this backend.
+if [[ "$WITH_MCODEX" -eq 1 ]]; then
+	step "1a. mcodex development helpers"
+	NATIVE_TOOLS=(codex-app-server-shim.py codex_app_server.py codex-history-catalog.py mcodex-ensure.py mcodex-bridge.py mcodex-handoff.py mcodex-node-maintenance.py mcodex-handoff-store.py mcodex-client-guard.py)
+	if [[ "$DRY_RUN" -eq 0 ]]; then
+		run_remote "$MCODEX_PYTHON -c 'import sys; assert sys.version_info >= (3,9), \"mcodex requires Python >=3.9\"'" || exit 1
+		# Private native caches must not sit below a group-writable app directory.
+		run_remote "$MCODEX_PYTHON -c 'import os,stat; path=os.path.expanduser(\"~/.agent-remote\"); os.makedirs(path,mode=0o700,exist_ok=True); info=os.lstat(path); assert stat.S_ISDIR(info.st_mode) and info.st_uid==os.getuid(),\"native app state must be an owned nonsymlink directory\"; os.chmod(path,0o700); cache=os.path.join(path,\"codex-history-cache\"); os.makedirs(cache,mode=0o700,exist_ok=True); info=os.lstat(cache); assert stat.S_ISDIR(info.st_mode) and info.st_uid==os.getuid(),\"native cache must be an owned nonsymlink directory\"; os.chmod(cache,0o700)'" || exit 1
+	fi
+	for TOOL in "${NATIVE_TOOLS[@]}"; do
+		copy "$REPO_ROOT/cluster/$TOOL" ".agent-remote/bin/$TOOL" || exit 1
+		run_remote "chmod 700 \$HOME/.agent-remote/bin/$TOOL" >/dev/null || exit 1
+		if [[ "$DRY_RUN" -eq 0 ]]; then
+			run_remote "$MCODEX_PYTHON -c \"import ast;ast.parse(open('\$HOME/.agent-remote/bin/$TOOL','rb').read())\"" || exit 1
+		fi
+	done
+	say "Native helpers installed only. See docs/mcodex-runtime.md for compatibility gates, matched hub deployment and idle cutover."
 fi
 
 # ── 1b. codex ────────────────────────────────────────────────────────────────

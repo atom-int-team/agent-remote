@@ -201,12 +201,52 @@ console.log("\ninspector column");
   check("and the transcript keeps its full width", narrow.open.detail === narrow.idle.detail, `${narrow.open.detail}px`);
 }
 
+console.log("\ninspector resizing");
+await page.setViewportSize({ width: 1600, height: 900 });
+await page.evaluate(() => { document.documentElement.dataset.inspect = "on"; });
+const inspectorWidth = () => page.locator("#inspector-region").evaluate(el => Math.round(el.getBoundingClientRect().width));
+const dragInspector = async (delta, cancel = false) => {
+  const rect = await page.locator("#inspector-resize").boundingBox();
+  await page.mouse.move(rect.x + 4, rect.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(rect.x + 4 + delta, rect.y + 100, { steps: 5 });
+  if (cancel) await page.keyboard.press("Escape");
+  await page.mouse.up();
+};
+await dragInspector(-120);
+check("dragging the left edge left widens the tool panel", await inspectorWidth() === 500);
+check("the tool panel width is saved", await page.evaluate(() => localStorage.getItem("agent-remote.inspectorWidth")) === "500");
+await dragInspector(60);
+check("dragging right narrows it", await inspectorWidth() === 440);
+await page.locator("#inspector-resize").press("ArrowLeft");
+check("keyboard resizing moves the left edge", await inspectorWidth() === 450 && await page.locator("#inspector-resize").getAttribute("aria-valuenow") === "450");
+await dragInspector(-100, true);
+check("Escape cancels without closing the panel", await inspectorWidth() === 450 && await page.evaluate(() => !document.documentElement.hasAttribute("data-resizing-inspector")));
+await page.reload({ waitUntil: "domcontentloaded" });
+await page.waitForSelector("#start-chat");
+await page.evaluate(() => { document.documentElement.dataset.inspect = "on"; });
+check("tool panel width survives reload", await inspectorWidth() === 450);
+await page.locator("#inspector-resize").press("End");
+check("maximum width leaves a readable conversation", await inspectorWidth() === 832 && (await layout()).detail.width >= 480);
+await page.setViewportSize({ width: 1400, height: 900 });
+await page.waitForTimeout(120);
+check("viewport shrink constrains the panel", await inspectorWidth() === 632 && (await layout()).detail.width >= 480);
+await page.setViewportSize({ width: 1600, height: 900 });
+await page.waitForTimeout(120);
+check("viewport growth restores the chosen width", await inspectorWidth() === 832);
+await page.locator("#inspector-resize").press("Home");
+check("minimum panel width keeps output usable", await inspectorWidth() === 320);
+await page.locator("#inspector-resize").dblclick();
+check("double-click restores the responsive default", await inspectorWidth() === 380 && await page.evaluate(() => localStorage.getItem("agent-remote.inspectorWidth")) === null);
+await page.evaluate(() => { delete document.documentElement.dataset.inspect; });
+check("closing the panel hides its resize handle", !(await page.locator("#inspector-resize").isVisible()));
+
 // ── navigation ─────────────────────────────────────────────────────────────
 await page.setViewportSize({ width: 1440, height: 900 });
 await page.waitForTimeout(120);
 console.log("\nnavigation");
 {
-  await page.click('.rail-item[data-section="codex"]');
+  await page.click('#search-chats');
   await page.waitForTimeout(120);
   let l = await layout();
   check("Browse history switches section", l.section === "codex", l.section);

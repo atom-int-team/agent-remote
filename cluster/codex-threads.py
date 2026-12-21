@@ -44,6 +44,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 
 SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 
@@ -385,9 +386,12 @@ def project_tail(path, max_entries, max_bytes, before=None, through=None):
                 return
             commands = sum(row.get("toolName", "").split(".")[-1] in
                            ("bash", "shell", "exec", "exec_command", "shell_command") for row in steps)
-            out.append({"seq": steps[0]["seq"], "kind": "steps",
+            summary = {"seq": steps[0]["seq"], "kind": "steps",
                         "text": "%d %s" % (len(steps), "action" if len(steps) == 1 else "actions"), "from": steps[0]["seq"],
-                        "through": steps[-1]["seq"], "count": len(steps), "commandCount": commands})
+                        "through": steps[-1]["seq"], "count": len(steps), "commandCount": commands}
+            if all("ts" in step and "endedAt" in step and step["ts"] <= step["endedAt"] for step in steps):
+                summary.update(ts=min(step["ts"] for step in steps), endedAt=max(step["endedAt"] for step in steps))
+            out.append(summary)
             steps.clear()
 
         for row in rows:
@@ -429,6 +433,9 @@ def project_tail(path, max_entries, max_bytes, before=None, through=None):
         row = tail_row(record, seen_text, pending_calls)
         if not row:
             continue
+        stamp = record_time(record)
+        if stamp is not None:
+            row["endedAt" if row["kind"] == "tool" else "ts"] = stamp
         # In newer rollouts a user/assistant row is recorded twice. Because we
         # are walking backwards, do not close the turn at the first user copy;
         # let the older duplicate lower its ordinal before the next visible row
@@ -448,6 +455,18 @@ def project_tail(path, max_entries, max_bytes, before=None, through=None):
         "olderCursor": entries[0]["seq"] if entries and has_older else None,
         "hasOlder": has_older,
     }
+
+
+def record_time(record):
+    value = record.get("timestamp")
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return int(dt.timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
 
 
 def tail_row(record, seen_text, pending_calls):
@@ -514,6 +533,9 @@ def tail_row(record, seen_text, pending_calls):
         row = pending_calls.pop(payload.get("call_id"), None)
         if row is not None:
             row["toolName"] = payload.get("name") or "tool"
+            stamp = record_time(record)
+            if stamp is not None:
+                row["ts"] = stamp
     if record_kind == "compacted":
         return {"seq": seq, "kind": "notice", "text": "context compacted"}
     return None

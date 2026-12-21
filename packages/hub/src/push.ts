@@ -335,7 +335,7 @@ export class PushStore {
  * These are the first non-GET routes in the hub, which is why `http.ts` now
  * runs its route table before the method check rather than after it.
  */
-export function createPushRoute(opts: { store: PushStore; token: string; log: (msg: string) => void }): Route {
+export function createPushRoute(opts: { store?: PushStore; token: string; log: (msg: string) => void }): Route {
 	const json = (res: ServerResponse, status: number, payload: unknown): void => {
 		const body = JSON.stringify(payload);
 		res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body), "cache-control": "no-store" });
@@ -362,8 +362,14 @@ export function createPushRoute(opts: { store: PushStore; token: string; log: (m
 			return true;
 		}
 
+		if (!opts.store) {
+			json(res, 503, { error: "Notifications are disabled on this hub. Enable notify.enabled and notify.web_push in the hub configuration." });
+			return true;
+		}
+		const store = opts.store;
+
 		if (url.pathname === "/push/key" && req.method === "GET") {
-			json(res, 200, { publicKey: opts.store.publicKey, devices: opts.store.count });
+			json(res, 200, { publicKey: store.publicKey, devices: store.count });
 			return true;
 		}
 
@@ -377,8 +383,8 @@ export function createPushRoute(opts: { store: PushStore; token: string; log: (m
 						json(res, 400, { error: "not a usable push subscription" });
 						return;
 					}
-					opts.store.add(body);
-					json(res, 200, { ok: true, devices: opts.store.count });
+					store.add(body);
+					json(res, 200, { ok: true, devices: store.count });
 				})
 				.catch((err: Error) => json(res, 400, { error: err.message }));
 			return true;
@@ -392,7 +398,7 @@ export function createPushRoute(opts: { store: PushStore; token: string; log: (m
 						json(res, 400, { error: "endpoint is required" });
 						return;
 					}
-					json(res, 200, { ok: true, removed: opts.store.remove(endpoint), devices: opts.store.count });
+					json(res, 200, { ok: true, removed: store.remove(endpoint), devices: store.count });
 				})
 				.catch((err: Error) => json(res, 400, { error: err.message }));
 			return true;

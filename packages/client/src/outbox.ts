@@ -44,6 +44,9 @@ export interface OutboxEntry {
 	queuedAt: number;
 	/** How many times this has been put on a socket, including the first. */
 	attempts: number;
+	/** Delivery may have happened; retry requires an explicit new request ID. */
+	deliveryUnconfirmed?: boolean;
+	rejectionReason?: string;
 }
 
 export class Outbox {
@@ -77,6 +80,18 @@ export class Outbox {
 		return entry;
 	}
 
+	markRejected(requestId: string, reason: string): OutboxEntry | undefined {
+		const entry = this.entries.get(requestId);
+		if (entry) { entry.rejectionReason = reason; this.save(); }
+		return entry;
+	}
+
+	markUnconfirmed(requestId: string): OutboxEntry | undefined {
+		const entry = this.entries.get(requestId);
+		if (entry) { entry.deliveryUnconfirmed = true; this.save(); }
+		return entry;
+	}
+
 	get(requestId: string): OutboxEntry | undefined {
 		return this.entries.get(requestId);
 	}
@@ -102,6 +117,7 @@ export class Outbox {
 		const resend: OutboxEntry[] = [];
 		const expired: OutboxEntry[] = [];
 		for (const entry of [...this.entries.values()]) {
+			if (entry.deliveryUnconfirmed || entry.rejectionReason) continue;
 			// A device clock that jumped backwards must not immortalise an entry.
 			if (now - entry.queuedAt > MAX_AGE_MS || entry.queuedAt > now + MAX_AGE_MS) {
 				this.entries.delete(entry.requestId);
@@ -133,6 +149,8 @@ export class Outbox {
 					sessionId: entry.sessionId,
 					message: entry.message,
 					queuedAt: typeof entry.queuedAt === "number" ? entry.queuedAt : Date.now(),
+					deliveryUnconfirmed: entry.deliveryUnconfirmed === true,
+					rejectionReason: typeof entry.rejectionReason === "string" ? entry.rejectionReason : undefined,
 					attempts: typeof entry.attempts === "number" ? entry.attempts : 1,
 				});
 			}

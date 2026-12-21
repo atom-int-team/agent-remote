@@ -24,6 +24,7 @@
  */
 
 import { escapeHtml, formatText, isImagePath } from "./render/markdown.js";
+import { mountHtmlPreview, type HtmlPreview } from "./html-preview.js";
 
 interface Loaded {
 	kind: "image" | "markdown" | "text" | "binary";
@@ -274,6 +275,7 @@ export function handleFileClick(target: HTMLElement): boolean {
 	}
 	const link = target.closest<HTMLElement>(".file-link[data-path]");
 	if (link?.dataset.path) {
+		if (!stack.length) sheetOpener = link;
 		openFile(link.dataset.path);
 		return true;
 	}
@@ -283,9 +285,12 @@ export function handleFileClick(target: HTMLElement): boolean {
 /** Open a path in whichever viewer suits it. */
 export function openFile(path: string, push = false): void {
 	if (isImagePath(path)) {
+		if (htmlPreview) closeFileSheet();
 		openImage(path);
 		return;
 	}
+	if (!stack.length && !sheetOpener) sheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+	disposeHtmlPreview();
 	if (push) stack.push(path);
 	else stack = [path];
 	renderSheet();
@@ -293,6 +298,7 @@ export function openFile(path: string, push = false): void {
 }
 
 function load(path: string): void {
+	if (isHtmlPath(path)) return;
 	void ensure(path)
 		.then(() => {
 			if (stack.at(-1) === path) renderSheet();
@@ -305,15 +311,33 @@ function load(path: string): void {
 /* ── the sheet: markdown, text, everything else ──────────────────────────── */
 
 let stack: string[] = [];
+let sheetOpener: HTMLElement | undefined;
+let htmlPreview: HtmlPreview | undefined;
+let htmlPreviewPath: string | undefined;
+
+function isHtmlPath(path: string): boolean {
+	return /\.html?$/i.test(path);
+}
+
+function disposeHtmlPreview(): void {
+	htmlPreview?.dispose();
+	htmlPreview = undefined;
+	htmlPreviewPath = undefined;
+}
 
 export function closeFileSheet(): void {
+	disposeHtmlPreview();
 	stack = [];
 	document.getElementById("file-sheet")?.remove();
+	if (sheetOpener?.isConnected) sheetOpener.focus({ preventScroll: true });
+	sheetOpener = undefined;
 }
 
 function renderSheet(): void {
 	const path = stack.at(-1);
 	if (!path) return;
+	// Transcript repaint and earlier file requests must not reset a running plot.
+	if (htmlPreview && htmlPreviewPath === path) return;
 	let backdrop = document.getElementById("file-sheet");
 	const fresh = !backdrop;
 	if (!backdrop) {
@@ -332,7 +356,25 @@ function renderSheet(): void {
 				ev.stopPropagation();
 				closeFileSheet();
 			}
+			if (ev.key === "Tab") {
+				const items = Array.from(backdrop?.querySelectorAll<HTMLElement>("button:not(:disabled), a[tabindex], iframe") ?? []);
+				const first = items[0];
+				const last = items.at(-1);
+				if (ev.shiftKey && (document.activeElement === first || document.activeElement === backdrop)) {
+					ev.preventDefault();
+					last?.focus();
+				} else if (!ev.shiftKey && document.activeElement === last) {
+					ev.preventDefault();
+					first?.focus();
+				}
+			}
 		});
+	}
+
+	if (isHtmlPath(path)) {
+		renderHtmlSheet(backdrop, path);
+		if (fresh) document.getElementById("file-close")?.focus({ preventScroll: true });
+		return;
 	}
 
 	const key = keyOf(path);
@@ -353,6 +395,7 @@ function renderSheet(): void {
 	if (fresh) backdrop.focus({ preventScroll: true });
 	document.getElementById("file-close")?.addEventListener("click", () => closeFileSheet());
 	document.getElementById("file-back")?.addEventListener("click", () => {
+		disposeHtmlPreview();
 		stack.pop();
 		const previous = stack.at(-1);
 		renderSheet();
@@ -386,6 +429,51 @@ function renderSheet(): void {
 		});
 	}
 	hydrateFiles(backdrop);
+}
+
+function renderHtmlSheet(backdrop: HTMLElement, path: string): void {
+	const name = path.split("/").pop() || path;
+	backdrop.innerHTML = `
+		<div class="sheet file-sheet html-sheet" role="dialog" aria-modal="true" aria-label="${escapeHtml(name)}">
+			<header>
+				${stack.length > 1 ? `<button class="icon" id="file-back" title="Back" aria-label="Back">‹</button>` : ""}
+				<h2>${escapeHtml(name)}</h2>
+				<button class="icon" id="file-close" title="Close" aria-label="Close">✕</button>
+			</header>
+			<p class="file-path"><code>${escapeHtml(path)}</code></p>
+			<div class="file-actions html-preview-actions">
+				<button id="file-expand" type="button" aria-pressed="false">Expand</button>
+				<button id="file-reload" type="button">Reload</button>
+				<button id="file-download" type="button" disabled>Download</button>
+			</div>
+			<div class="html-preview" id="html-preview"></div>
+			<span tabindex="0" class="html-preview-focus-end"></span>
+		</div>`;
+	htmlPreviewPath = path;
+	htmlPreview = mountHtmlPreview(backdrop.querySelector<HTMLElement>("#html-preview")!, {
+		token, sessionId, path, host: hostLabel, onEscape: closeFileSheet,
+	});
+	backdrop.querySelector("#file-close")?.addEventListener("click", closeFileSheet);
+	backdrop.querySelector("#file-back")?.addEventListener("click", () => {
+		disposeHtmlPreview();
+		stack.pop();
+		const previous = stack.at(-1);
+		renderSheet();
+		backdrop.focus({ preventScroll: true });
+		if (previous) load(previous);
+	});
+	backdrop.querySelector("#file-reload")?.addEventListener("click", () => htmlPreview?.reload());
+	backdrop.querySelector("#file-download")?.addEventListener("click", () => htmlPreview?.download());
+	// Tab out of an opaque iframe does not bubble through the parent dialog.
+	backdrop.querySelector(".html-preview-focus-end")?.addEventListener("focus", () => {
+		backdrop.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+	});
+	const expand = backdrop.querySelector<HTMLButtonElement>("#file-expand");
+	expand?.addEventListener("click", () => {
+		const expanded = backdrop.querySelector(".html-sheet")?.classList.toggle("expanded") ?? false;
+		expand.textContent = expanded ? "Restore" : "Expand";
+		expand.setAttribute("aria-pressed", String(expanded));
+	});
 }
 
 function sheetBody(path: string, loaded: Loaded | undefined, failure: string | undefined): string {

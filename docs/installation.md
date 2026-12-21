@@ -112,17 +112,37 @@ points at an address nobody can reach.
 The agent needs permission to use an AI model, just as a mail app needs your
 email account.
 
-**The easy way — from the app.** Open **Settings → Pi accounts**. You'll see
-the providers Pi supports; each can be connected through a browser sign-in, a
-device code or an API key. Until Pi can use a model, **New chat** shows a
-**Sign in** button instead of starting a chat that could never answer.
+**From the app**, open **Settings → Pi accounts → Add account**, choose a
+provider, and sign in or save an API key. You can save several accounts for the
+same provider and give each a recognizable name. Adding another account keeps
+your existing logins.
 
-**If the hub has no screen** (a typical server), a browser sign-in ends on a
-`localhost` page that fails to open. That's expected: copy the whole address of
-that page, paste it into the sign-in dialog, and the sign-in finishes.
+The account menu offers **Rename**, **Make default for new chats**, **Sign in again…**,
+and **Remove**. Each provider has its own default. Use **Sign in again…** only when a
+saved login needs authentication again.
 
-The credential is saved in `~/.pi/agent/auth.json`, belonging to the user the
-hub runs as.
+New chats use the saved default account for their model provider. Inside a Pi
+chat, use the account control in the chat header to choose a saved account.
+Switching within the same provider keeps the model and reasoning setting;
+choosing another provider asks for a matching model. Both preserve the
+conversation. A switch requested during a response waits for that response
+to finish and can be cancelled. It affects that chat only; other conversations and new-chat defaults
+stay unchanged. If switching fails, the hub restores the previous account and
+lets you explicitly keep using it or try another account.
+
+For a browser sign-in on a server without a screen, a `localhost` redirect may
+fail to load. Copy its full address and paste it into the sign-in dialog.
+Device-code sign-in can be completed from any device.
+
+Existing credentials in `~/.pi/agent/auth.json` are registered in place. New
+accounts have private canonical credential files under
+`~/.agent-remote/pi-accounts/`; OAuth refreshes update the selected account's
+file directly. Account names, defaults, and migration metadata are stored
+separately from credentials. Removing an account used by live chats requires
+switching or archiving those chats first; saved conversations remain readable.
+
+Saved-account switching applies to hub-managed Pi, including chats doing work
+over SSH. An independent Pi process installed on a remote host signs in there.
 
 **From a terminal**, if you prefer — and the only way for a Pi that you declared
 in `config.toml` yourself:

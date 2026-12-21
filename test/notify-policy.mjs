@@ -333,5 +333,18 @@ console.log("\nweb push");
   h.notifier.stop();
 }
 
+{
+  const h = harness({}, {sessions: new Map([["native", fakeSession("native", {state: "archived"})]])});
+  const request = {id: 7, generation: "daemon-1"};
+  h.registry.emit("native", {type: "event", sessionId: "native", seq: 1, event: {type: "native_request", request}});
+  h.registry.emit("native", {type: "event", sessionId: "native", seq: 2, event: {type: "native_state", data: {requests: [request]}}});
+  await sleep(10);
+  check("detached native input notifies once despite state replay", h.posts.length === 1);
+  const notification = JSON.parse(h.posts[0]?.body ?? "{}");
+  check("native input notification links back to the archived conversation", notification.event === "session_input" && notification.sessionId === "native");
+  check("native request notification never prompts or resumes work", h.registry.prompts.length === 0);
+  h.notifier.stop();
+}
+
 console.log(`\nRESULT: ${failures ? `${failures} FAILURE(S)` : "PASS"}\n`);
 process.exit(failures ? 1 : 0);

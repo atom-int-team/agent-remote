@@ -54,6 +54,9 @@ no framework, no network.
 `session-cwd`, `pi-threads`, `files`, `file-links`, `workflow-lifecycle`,
 `durable-wakeups`, `turn-fold`, `working-clock`, `hub-pi`, `add-host-identity`, `installer-service`.
 
+`html-preview-transport` covers the authenticated HTML preview route, its size
+limit, and incomplete transfer failures.
+
 **Browser tests** drive the built client with Playwright — run `npm run build`
 first, since they serve `packages/client/dist` rather than the sources:
 
@@ -63,6 +66,15 @@ node test/layout.mjs        # and session-recents, session-history-browser,
                             # composer, activity-ui, transcript-follow,
                             # transcript-rhythm, watch-ui, file-viewer-ui, …
 ```
+
+HTML previews also have `node test/html-preview-ui.mjs` for browser isolation
+and viewer lifecycle, and `node test/html-preview-compat.mjs` for real Plotly and
+Chemiscope documents. Prepare the compatibility fixtures separately using
+[their instructions](test/fixtures/html-preview/README.md); the tests themselves
+run offline. Plotting libraries are test-only dependencies and are not part of
+the production client bundle. Both tests use Chromium by default;
+`MA_HTML_PREVIEW_BROWSER=firefox` or `MA_HTML_PREVIEW_BROWSER=webkit` selects
+another installed browser.
 
 **Python tests** cover the cluster side and the installers: `runner-idle.py`,
 `install-pi.py`, `install-pi-shared.py`, `remove-host.py`, `model-catalog.py`, `deploy-cluster.py`.

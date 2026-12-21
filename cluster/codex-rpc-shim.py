@@ -45,6 +45,8 @@ import subprocess
 import sys
 import threading
 import importlib.util
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 _catalog_spec = importlib.util.spec_from_file_location("model_catalog", str(Path(__file__).with_name("model-catalog.py")))
@@ -110,6 +112,101 @@ def assistant_message(blocks):
     return {"role": "assistant", "content": blocks}
 
 
+class ContextReader:
+    """Incremental, local-only usage reader. Called only on the stats worker."""
+
+    def __init__(self, root=None):
+        self.root = Path(root) if root is not None else Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions"
+        self.thread = None
+        self.path = None
+        self.identity = None
+        self.offset = 0
+        self.mtime = None
+        self.model = None
+        self.usage = {"tokens": None, "state": "waiting"}
+
+    def read(self, thread, selected_model=""):
+        if thread != self.thread:
+            self.thread, self.path, self.identity = thread, None, None
+            self.offset, self.model = 0, None
+            self.usage = {"tokens": None, "state": "waiting"}
+        if not thread:
+            return {"tokens": None, "state": "waiting"}
+        try:
+            if self.path is None or not self.path.exists():
+                # Do not turn a thread id into a glob or a path supplied by the peer.
+                self.path = next((p for p in self.root.rglob("rollout-*.jsonl") if p.name.endswith("-" + thread + ".jsonl")), None)
+            if self.path is None:
+                return {"tokens": None, "state": "waiting"}
+            with self.path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                identity = (stat.st_dev, stat.st_ino)
+                if identity != self.identity or stat.st_size < self.offset or (stat.st_size == self.offset and self.mtime != stat.st_mtime_ns):
+                    self.offset, self.model = 0, None
+                    self.usage = {"tokens": None, "state": "waiting"}
+                self.identity, self.mtime = identity, stat.st_mtime_ns
+                stream.seek(self.offset)
+                # Take a finite snapshot even while Codex keeps appending output.
+                while stream.tell() < stat.st_size:
+                    line = stream.readline(stat.st_size - stream.tell())
+                    if not line or not line.endswith(b"\n"):
+                        # The writer can be halfway through a JSON object. Re-read
+                        # that line next time instead of consuming a broken record.
+                        break
+                    self.offset = stream.tell()
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    self.consume(record)
+        except OSError:
+            return {"tokens": None, "state": "waiting"}
+        if selected_model and self.model != selected_model:
+            return {"tokens": None, "state": "waiting", "model": "openai/" + selected_model}
+        return dict(self.usage)
+
+    def consume(self, record):
+        if not isinstance(record, dict):
+            return
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            return
+        kind = record.get("type")
+        if kind == "turn_context":
+            model = payload.get("model")
+            if isinstance(model, str) and model != self.model:
+                self.model = model
+                self.usage = {"tokens": None, "state": "waiting", "model": "openai/" + model}
+        if kind == "compacted" or (kind == "event_msg" and payload.get("type") in ("context_compacted", "compaction_start", "compaction_end")):
+            self.usage = {"tokens": None, "state": "compacting", **({"model": "openai/" + self.model} if self.model else {})}
+        if kind != "event_msg" or payload.get("type") != "token_count":
+            return
+        info = payload.get("info")
+        if not isinstance(info, dict) or not isinstance(info.get("last_token_usage"), dict):
+            return
+        tokens = info["last_token_usage"].get("total_tokens")
+        limit = info.get("model_context_window")
+        # Require an associated model; an unlabelled count cannot safely survive
+        # selection changes. Never sum cache/reasoning fields into total_tokens.
+        if not self.model or type(tokens) is not int or tokens < 0:
+            return
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            return
+        self.usage = {"model": "openai/" + self.model, "tokens": None, "state": "waiting"}
+        if limit is not None:
+            self.usage.update(tokens=tokens, contextWindow=limit, state="ready")
+        for key, source in (("lastRequest", "last_token_usage"), ("sessionUsage", "total_token_usage")):
+            counts = info.get(source)
+            if isinstance(counts, dict):
+                self.usage[key] = {"inputTokens": counts.get("input_tokens"),
+                                   "cachedInputTokens": counts.get("cached_input_tokens"),
+                                   "outputTokens": counts.get("output_tokens")}
+        try:
+            self.usage["updatedAt"] = int(datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).timestamp() * 1000)
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            pass
+
+
 class Shim(object):
     def __init__(self, args):
         self.args = args
@@ -139,6 +236,11 @@ class Shim(object):
         # to stop emitting. Replaced per turn.
         self.turn_closed = threading.Event()
         self.stopping = False
+        self.title_checked = False
+        self.cancel_before_spawn = False
+        self.context_reader = ContextReader()
+        self.stats_requests = queue.Queue()
+        self.stats_worker = None
 
     # ── hub → shim ────────────────────────────────────────────────────────────
 
@@ -191,6 +293,11 @@ class Shim(object):
                 worker = threading.Thread(target=self.list_models, args=(msg,), daemon=True)
                 self.catalog_threads = [thread for thread in self.catalog_threads if thread.is_alive()] + [worker]
                 worker.start()
+            elif kind == "get_session_stats":
+                if self.stats_worker is None:
+                    self.stats_worker = threading.Thread(target=self.read_stats, daemon=True)
+                    self.stats_worker.start()
+                self.stats_requests.put(msg.get("id"))
             elif kind == "set_model":
                 self.set_model(msg)
             elif kind == "set_thinking_level":
@@ -200,6 +307,16 @@ class Shim(object):
         self.stopping = True
         self.abort()
         self.prompts.put(None)
+
+    def read_stats(self):
+        while True:
+            request_id = self.stats_requests.get()
+            try:
+                usage = self.context_reader.read(self.thread_id, self.model)
+                emit({"type": "response", "id": request_id, "success": True, "data": {"contextUsage": usage}})
+            except Exception:
+                # Optional telemetry must not take down prompt/abort processing.
+                emit({"type": "response", "id": request_id, "success": False, "error": "Context usage could not be read"})
 
     def list_models(self, msg):
         with self.catalog_lock:
@@ -353,6 +470,9 @@ class Shim(object):
     def abort(self):
         with self.proc_lock:
             proc = self.proc
+            if self.turn_active and proc is None:
+                self.cancel_before_spawn = True
+                return
         if not proc or proc.poll() is not None:
             return
         self.aborts += 1
@@ -389,6 +509,7 @@ class Shim(object):
             self.aborts = 0
             self.turn_closed = threading.Event()
             with self.proc_lock:
+                self.cancel_before_spawn = False
                 self.turn_active = True
             try:
                 self.run_turn(prompt)
@@ -414,30 +535,76 @@ class Shim(object):
         argv.append(prompt)
         return argv
 
+    def title_prompt(self, prompt):
+        """Optional metadata work inside the existing turn, using its own model/auth.
+
+        A failed/legacy control connection leaves the user's prompt untouched.
+        Never hold the model/abort lock across this bounded HTTP request.
+        """
+        if self.title_checked:
+            return prompt
+        self.title_checked = True
+        url = os.environ.get("AGENT_REMOTE_CONTROL_URL")
+        token = os.environ.get("AGENT_REMOTE_CONTROL_TOKEN")
+        if not url or not token:
+            return prompt
+        try:
+            request = urllib.request.Request(
+                url.rstrip("/") + "/control",
+                data=json.dumps({"op": "session_hello", "version": "2026-09-17.1"}).encode(),
+                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=2) as response:
+                if json.load(response).get("needsTitle") is not True:
+                    return prompt
+        except Exception:
+            return prompt
+        # Credentials are referenced by environment name, never put in a prompt.
+        return prompt + '''
+
+[agent-remote session metadata]
+Once the user's task is clear, optionally name this session during this turn.
+Choose a specific 4–8 word title (at most 60 characters) in the user's language;
+preserve distinguishing project/scientific names and describe the task, not a
+claimed result. Use your shell tool to run the following, replacing the title
+string. This only updates your own session's label. Existing explicit names are
+protected. If unavailable or refused, skip it; do not retry or delay the work.
+python3 - <<'AGENT_REMOTE_TITLE'
+import json, os, urllib.request
+data = json.dumps({"op": "session_set_title", "title": "YOUR CONCISE TITLE"}).encode()
+req = urllib.request.Request(os.environ["AGENT_REMOTE_CONTROL_URL"].rstrip("/") + "/control", data=data,
+    headers={"Authorization": "Bearer " + os.environ["AGENT_REMOTE_CONTROL_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=5) as response:
+    print(response.read().decode())
+AGENT_REMOTE_TITLE
+[/agent-remote session metadata]'''
+
     def run_turn(self, prompt):
-        with self.proc_lock:
-            self.active_model, self.active_reasoning = self.model, self.reasoning
-            argv = self.build_argv(prompt)
+        prompt = self.title_prompt(prompt)
         # agent_end is the single most load-bearing event in the protocol — it
         # is the ONLY signal a turn ended. Every exit path below must reach it,
         # or the session looks permanently busy forever after.
         emit({"type": "agent_start"})
         try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                bufsize=1,
-            )
+            with self.proc_lock:
+                if self.cancel_before_spawn:
+                    emit({"type": "agent_end"})
+                    return
+                self.active_model, self.active_reasoning = self.model, self.reasoning
+                argv = self.build_argv(prompt)
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    bufsize=1,
+                )
+                self.proc = proc
         except OSError as err:
             emit({"type": "extension_error", "error": "cannot run %s: %s" % (self.args.codex, err)})
             emit({"type": "agent_end"})
             return
-
-        with self.proc_lock:
-            self.proc = proc
 
         # Drained on a thread: a turn that writes a lot to stderr would
         # otherwise fill the pipe and deadlock against our stdout read.

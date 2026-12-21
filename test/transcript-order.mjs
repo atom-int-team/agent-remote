@@ -207,5 +207,66 @@ console.log("\nSTABILITY");
     container.children.length === before.length && container.children.every((c, i) => c === before[i]));
 }
 
+// Stream snapshots mutate existing items; every intermediate answer must paint
+// before message_end, including a replacement with the same number of chars.
+console.log("\nLIVE SNAPSHOTS");
+{
+  const container = new El();
+  const view = new TranscriptView(container);
+  const t = new Transcript();
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } });
+  for (const text of ["first", "first token", "other token", "other token arrives"]) {
+    t.apply({ type: "message_update", message: { role: "assistant", content: [{ type: "text", text }] } });
+    view.render(t.items, true);
+    check(`partial answer visible before completion: ${text}`, bottom(container).includes(text));
+    check("the streamed message is still live", t.items.at(-1).done === false);
+  }
+  const item = t.items.at(-1);
+  item.blocks[0].text = "in-place correction";
+  view.render(t.items, true);
+  check("in-place text mutation repaints", bottom(container).includes("in-place correction"));
+}
+{
+  const t = new Transcript();
+  const common = { nativeKey: "thread/turn/tool", toolCallId: "live-tool", toolName: "bash" };
+  t.apply({ ...common, type: "tool_execution_start", nativeRevision: "1", args: { command: "pwd" } });
+  const tool = t.items.at(-1);
+  check("native tool accepts partial output", t.apply({ ...common, type: "tool_execution_update", nativeRevision: "2", partialResult: { content: [{ type: "text", text: "working" }] } }));
+  check("native partial output keeps the same running tool and input", t.items.at(-1) === tool && tool.state === "running" && tool.partial === "working" && tool.args.command === "pwd");
+  t.apply({ ...common, type: "tool_execution_end", nativeRevision: "3", result: { content: [{ type: "text", text: "done" }] } });
+  check("native completion replaces partial output", tool.state === "done" && tool.result === "done" && tool.partial === undefined);
+}
+
+{
+  const t = new Transcript();
+  const snapshot = (key, text, activity = false) => ({ type: "message_end", nativeKey: `thread/turn/${key}`, nativeRevision: "1", nativeActivity: activity, message: { role: "assistant", content: [{ type: activity ? "thinking" : "text", [activity ? "thinking" : "text"]: text }] } });
+  t.apply(snapshot("live-answer", "identical answer"));
+  t.apply(snapshot("thought", "Inspecting output", true));
+  t.apply({ type: "tool_execution_start", nativeKey: "thread/turn/tool", nativeRevision: "1", nativeActivity: true, toolCallId: "tool", toolName: "bash", args: { command: "pwd" } });
+  t.apply({ type: "native_turn_snapshot", threadId: "thread", turnId: "turn", keys: ["thread/turn/canonical"], preserveActivity: true });
+  t.apply(snapshot("canonical", "identical answer"));
+  check("canonical answer replaces the live identity without comparing text", t.items.filter(item => item.kind === "assistant" && item.blocks.some(block => block.type === "text")).length === 1 && t.items.some(item => item.id === "native:thread/turn/canonical"));
+  check("canonical read preserves native thinking and tools", t.items.length === 3 && t.items.some(item => item.kind === "tool"));
+  t.apply({ type: "tool_execution_update", nativeKey: "thread/turn/tool", nativeRevision: "2", nativeActivity: true, toolCallId: "tool", partialResult: { content: [{ type: "text", text: "continued output" }] } });
+  check("preserved native activity bypasses canonical membership", t.items.find(item => item.kind === "tool").partial === "continued output");
+  t.prependHistory([{ type: "event", seq: 1, ts: Date.now(), event: snapshot("old-thought", "Earlier inspection", true) }, { type: "event", seq: 2, ts: Date.now(), event: snapshot("live-answer", "identical answer") }]);
+  check("older page retains activity while excluding superseded answer identities", t.items.length === 4 && t.items.some(item => item.id === "native:thread/turn/old-thought") && !t.items.some(item => item.id === "native:thread/turn/live-answer"));
+}
+
+{
+  const t = new Transcript();
+  const delta = (type, contentIndex, payload) => t.apply({ type: "message_update", assistantMessageEvent: { type, contentIndex, ...payload } });
+  delta("thinking_delta", 0, { delta: "Inspecting " });
+  delta("thinking_delta", 0, { delta: "results" });
+  delta("text_delta", 2, { delta: "Answer" });
+  check("delta-only thinking and text retain block order despite skipped tool indices", t.items.at(-1).blocks.map(block => `${block.type}:${block.text}`).join("|") === "thinking:Inspecting results|text:Answer");
+  t.apply({ type: "message_update", message: { role: "assistant", content: [{ type: "text", text: "Authoritative" }] }, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Authoritative" } });
+  check("snapshot takes precedence over accompanying delta without doubling", t.items.at(-1).blocks[0].text === "Authoritative");
+  delta("text_delta", 0, { delta: " snapshot" });
+  check("delta can continue a preceding authoritative snapshot", t.items.at(-1).blocks[0].text === "Authoritative snapshot");
+  t.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "ignored", partial: { role: "assistant", content: [{ type: "text", text: "Partial snapshot" }] } } });
+  check("Pi nested partial snapshot is authoritative too", t.items.at(-1).blocks[0].text === "Partial snapshot");
+}
+
 console.log(`\nRESULT: ${failures === 0 ? "PASS" : `${failures} FAILURE(S)`}\n`);
 process.exit(failures === 0 ? 0 : 1);

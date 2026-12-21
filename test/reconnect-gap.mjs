@@ -37,10 +37,11 @@ const whole = [snapshot(101, 10), snapshot(102, 20), snapshot(103, 30), done(104
 const holed = [done(104, "the whole answer")];
 
 let replay = whole;
+let publish;
 const summary = { sessionId: id, host: "lab", cwd: "/work", agent: "pi", state: "running", seq: 104, createdAt: 1, lastActivity: 2 };
 const session = { meta: summary, seq: 104, replay: async (since) => replay.filter((entry) => entry.seq > since), historyBefore: () => ({ entries: [], hasOlder: false }) };
 const registry = {
-  subscribe: () => () => {}, subscribeRoster: () => () => {},
+  subscribe: listener => { publish = listener; return () => {}; }, subscribeRoster: () => () => {},
   hostRoster: () => ({ hosts: ["lab"], historyHosts: [], historyAgents: {} }),
   hostStatuses: () => [], list: () => [summary],
   get: (wanted) => (wanted === id ? session : undefined),
@@ -89,6 +90,54 @@ check("a log that no longer reaches the cursor still says so", rotated.attached.
 replay = whole;
 const cold = await attach(0);
 check("a first attach is never a gap", cold.attached.gap === false, `gap=${cold.attached.gap}`);
+
+// A busy session publishes another event while the historical disk read
+// yields. The phone drops every seq below the highest frame already received.
+const arrived = done(105, "live answer");
+replay = [done(103, "missed part"), done(104, "missed answer")];
+session.replay = async since => {
+  const rows = replay.filter(entry => entry.seq > since);
+  if (since === 102) {
+    await Promise.resolve();
+    replay.push(arrived);
+    session.seq = arrived.seq;
+    publish(id, arrived);
+  }
+  return rows;
+};
+const concurrent = await attach(102);
+check("the replay boundary describes the snapshot at attach", concurrent.attached.seq === 104);
+check("disk replay reaches the phone before concurrent live events",
+  concurrent.entries.map(e => e.seq).join(",") === "103,104,105", concurrent.entries.map(e => e.seq).join(","));
+
+// Changing chats can detach a session before its disk read completes.
+let started, finish;
+const reading = new Promise(resolve => { started = resolve; });
+session.replay = () => new Promise(resolve => { finish = resolve; started(); });
+const switching = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+await new Promise((resolve, reject) => { switching.once("open", resolve); switching.once("error", reject); });
+const received = [];
+switching.on("message", raw => received.push(JSON.parse(raw.toString())));
+const send = msg => switching.send(JSON.stringify(msg));
+const barrier = () => new Promise(resolve => {
+  const listener = raw => {
+    if (JSON.parse(raw.toString()).type !== "pong") return;
+    switching.off("message", listener);
+    resolve();
+  };
+  switching.on("message", listener);
+  send({ type: "ping" });
+});
+send({ type: "auth", token: "test-token" });
+send({ type: "attach", sessionId: id, since: 102 });
+await reading;
+send({ type: "detach", sessionId: id });
+await barrier();
+finish(replay);
+await barrier();
+check("a completed disk read cannot reattach a chat that was closed",
+  !received.some(msg => msg.type === "attached" || msg.type === "event"));
+switching.close();
 
 server.close();
 console.log(failures ? `\n${failures} failed` : "\nall good");

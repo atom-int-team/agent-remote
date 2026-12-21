@@ -20,6 +20,8 @@ import errno
 import json
 import os
 import signal
+import stat
+import tempfile
 import socket
 import subprocess
 import sys
@@ -53,9 +55,59 @@ MAX_BUFFER_LINES = 20000
 MAX_BUFFER_BYTES = 64 * 1024 * 1024
 
 
+# Log writes that failed since the last one that worked, and the latest reason.
+_log_failures = 0
+_log_failure_reason = None
+
+
 def log(msg):
-    sys.stderr.write("[runner %s] %s\n" % (time.strftime("%H:%M:%S"), msg))
-    sys.stderr.flush()
+    """
+    Write one diagnostic line to stderr. Never raises.
+
+    On a cluster, stderr is the Slurm job log in the user's home, and that home
+    has a quota. Once it filled up, every write here raised EDQUOT, and log() is
+    called from nearly everything: dispatch() logs each command before handling
+    it, so `ping` was answered with an error instead of a pong and the hub
+    dropped a healthy allocation as dead. The same exception would end the
+    accept loop, the stdout pump and the idle reaper. A diagnostic line is worth
+    less than the session it describes, so a failed write is dropped and counted,
+    and the count is reported once stderr accepts writes again.
+
+    No lock: the signal handler logs too, and a lock held by the thread it
+    interrupted would deadlock. A miscounted failure costs nothing.
+    """
+    global _log_failures, _log_failure_reason
+    stamp = time.strftime("%H:%M:%S")
+    try:
+        if _log_failures:
+            sys.stderr.write("[runner %s] %d earlier log write(s) failed: %s\n"
+                             % (stamp, _log_failures, _log_failure_reason))
+        sys.stderr.write("[runner %s] %s\n" % (stamp, msg))
+        sys.stderr.flush()
+        _log_failures = 0
+    except Exception as e:  # noqa: BLE001 - logging must never take the runner down
+        _log_failures += 1
+        _log_failure_reason = e
+
+
+def require_private_directory(path):
+    """Require an existing private directory with no symlink components."""
+    path = os.path.abspath(path)
+    current = os.path.sep
+    for part in path.split(os.path.sep):
+        if not part:
+            continue
+        current = os.path.join(current, part)
+        st = os.lstat(current)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError("runtime directory contains a symlink or non-directory: " + current)
+        if st.st_uid not in (0, os.getuid()):
+            raise ValueError("runtime directory has an untrusted owner: " + current)
+        if st.st_mode & 0o022 and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX):
+            raise ValueError("runtime directory has a writable ancestor: " + current)
+    st = os.lstat(path)
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("runtime directory must be owned by this user and mode 0700: " + path)
 
 
 class Session:
@@ -219,23 +271,19 @@ class Session:
         return queued
 
     def terminate(self):
+        terminate_all([self])
+
+    def signal_group(self, sig):
         if self.proc.poll() is not None:
             return
         try:
-            os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            os.killpg(os.getpgid(self.proc.pid), sig)
         except OSError:
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
-        for _ in range(50):
-            if self.proc.poll() is not None:
-                return
-            time.sleep(0.1)
-        try:
-            os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
-        except OSError:
-            pass
+            if sig == signal.SIGTERM:
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
 
     def info(self):
         return {
@@ -250,9 +298,31 @@ class Session:
         }
 
 
+def terminate_all(sessions, grace=5.0):
+    """SIGTERM every child, give them one shared grace period, then SIGKILL.
+
+    One at a time cost 5s per child that ignores SIGTERM (a native adapter
+    does while its turn runs), which outlasts a supervisor's own deadline.
+    """
+    for session in sessions:
+        session.signal_group(signal.SIGTERM)
+    deadline = time.time() + grace
+    while time.time() < deadline and any(s.proc.poll() is None for s in sessions):
+        time.sleep(0.1)
+    for session in sessions:
+        session.signal_group(signal.SIGKILL)
+
+
 class Runner:
+    # The hub we must not outlive (--parent-pid), or None.
+    parent_pid = None
+
     def __init__(self, args):
         self.args = args
+        # A hub-local runner is never re-adopted: a restarted hub spawns a fresh
+        # one. Left running, an orphan holds agents nobody can reach, and one
+        # mid-turn keeps writing a conversation the new hub has just resumed.
+        self.parent_pid = getattr(args, "parent_pid", 0) or None
         self.sessions = {}
         self.sessions_lock = threading.Lock()
         # A LIST, not a single connection. The hub's tunnel readiness probe dials
@@ -275,6 +345,13 @@ class Runner:
         # port the hub reads always belongs to a tunnel that is actually up.
         self.relay_port = 0
         self.relay_proc = None
+        # Each allocation owns its compute-side service listeners. Fixed ports
+        # collide when old and replacement jobs overlap on the same node.
+        # Keep these choices for the runner's lifetime, including SSH reconnects:
+        # children keep the URLs they received when spawned.
+        self.relay_service_ports = {}
+        self.socket_identity = None
+        self.endpoint_identity = None
 
     # ── control-connection plumbing ───────────────────────────────────────────
 
@@ -311,12 +388,16 @@ class Runner:
         if self.args.socket:
             if self.args.relay_host:
                 raise ValueError('--socket cannot be combined with --relay-host')
+            self.args.socket = os.path.abspath(os.path.expanduser(self.args.socket))
+            require_private_directory(os.path.dirname(self.args.socket))
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             # The hub creates a private directory. Also restrict the socket
             # before bind, so there is no world-writable creation window.
             previous_umask = os.umask(0o177)
             try:
                 srv.bind(self.args.socket)
+                st = os.lstat(self.args.socket)
+                self.socket_identity = (st.st_dev, st.st_ino)
             finally:
                 os.umask(previous_umask)
             bound_port = 0
@@ -333,11 +414,23 @@ class Runner:
         # The tunnel first, then the endpoint: the hub polls the endpoint and the
         # relay port has to be in the very first version it reads.
         if self.args.relay_host:
+            reserved = []
+            try:
+                for port in (self.args.relay_llm_port, self.args.relay_control_port):
+                    if port and port not in self.relay_service_ports:
+                        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        reserved.append(listener)
+                        listener.bind(('127.0.0.1', 0))
+                        self.relay_service_ports[port] = listener.getsockname()[1]
+            finally:
+                for listener in reserved:
+                    listener.close()
             self.relay_port = self.open_relay(bound_port)
             if not self.relay_port:
                 log("no tunnel to %s — the hub has no route to this node; giving up"
                     % self.args.relay_host)
-                return
+                srv.close()
+                return 1
             threading.Thread(target=self.relay_loop, args=(bound_port,), daemon=True).start()
 
         self.write_endpoint(bound_port)
@@ -408,8 +501,12 @@ class Runner:
         kind = msg.get("type")
         # Low volume (a handful per prompt) and the single most useful line in
         # the log when a deployment misbehaves: it distinguishes "the hub never
-        # sent it" from "the agent never answered".
-        log("<- %s %s" % (kind, (msg.get("sessionId") or "")[:8]))
+        # sent it" from "the agent never answered". Heartbeat pings are left
+        # out. They arrive every few seconds for the whole allocation, made up
+        # most of every log (and of the quota-limited job log on a cluster),
+        # and a missing pong already shows up on the hub as "heartbeat lost".
+        if kind != "ping":
+            log("<- %s %s" % (kind, (msg.get("sessionId") or "")[:8]))
         handler = getattr(self, "cmd_" + kind, None) if isinstance(kind, str) else None
         if handler is None:
             self.send({"type": "error", "message": "unknown command: %r" % (kind,)})
@@ -425,6 +522,7 @@ class Runner:
             "expiresAt": self.expires_at,
             "pid": os.getpid(),
             "sessions": self.session_infos(),
+            **self.runtime_metadata(),
         })
 
     def cmd_open(self, msg):
@@ -458,6 +556,19 @@ class Runner:
                 })
                 return
 
+            if msg.get("attachOnly"):
+                if existing is not None:
+                    # The child is gone, but its buffered final output still
+                    # belongs to this conversation. Offer replay without ever
+                    # starting another owner or claiming it is alive.
+                    self.send({"type": "opened", "sessionId": session_id,
+                               "pid": existing.pid, "resumed": True,
+                               "seq": existing.seq, "replayOnly": True})
+                    return
+                self.send({"type": "error", "sessionId": session_id,
+                           "message": "agent process ended; explicit resume required"})
+                return
+
             cwd = os.path.expanduser(msg.get("cwd") or "~")
             if not os.path.isdir(cwd):
                 self.send({
@@ -470,7 +581,7 @@ class Runner:
             argv = msg.get("argv") or [self.args.agent_command, "--mode", "rpc"]
             argv = [os.path.expanduser(a) for a in argv]
             try:
-                session = Session(session_id, argv, cwd, msg.get("env") or {})
+                session = Session(session_id, argv, cwd, self.child_env(msg.get("env") or {}))
             except OSError as e:
                 self.send({
                     "type": "error",
@@ -566,6 +677,9 @@ class Runner:
         for seq, line in entries:
             if not self.send({"type": "line", "sessionId": session_id, "seq": seq, "line": line}):
                 return
+        if msg.get("replayComplete"):
+            self.send({"type": "replay_complete", "sessionId": session_id,
+                       "alive": session.alive(), "exitCode": session.exit_code})
 
     def cmd_send(self, msg):
         """
@@ -685,21 +799,19 @@ class Runner:
         True if this line is our own readiness probe's reply.
 
         Such a line is swallowed: it is the runner's bookkeeping, not part of
-        the conversation, and forwarding it would put a stray response into the
-        hub's transcript. Only parsed while the session is still starting, so
-        this costs nothing once running.
+        the conversation. Several probes can be queued during startup: their
+        later replies must still be swallowed after the first marks us ready.
         """
-        if session.ready:
-            return False
         if READY_PROBE_ID not in line:
             return False
         try:
             parsed = json.loads(line)
         except ValueError:
             return False
-        if parsed.get("id") != READY_PROBE_ID:
+        if not isinstance(parsed, dict) or parsed.get("type") != "response" or parsed.get("id") != READY_PROBE_ID:
             return False
-        self.announce_ready(session)
+        if not session.ready:
+            self.announce_ready(session)
         return True
 
     def pump_stderr(self, session):
@@ -733,6 +845,24 @@ class Runner:
         with self.sessions_lock:
             return any(s.has_work() for s in self.sessions.values())
 
+    def hub_gone(self):
+        """
+        True once the process named by --parent-pid no longer exists.
+
+        Given by the hub rather than read from getppid() at startup: a hub that
+        dies in the first moments, before we get that far, would otherwise leave
+        us recording init as our parent and waiting for it forever. Checked by
+        pid rather than by parentage, so a `python3` wrapper that does not exec
+        sits between us harmlessly. A recycled pid only keeps us alive.
+        """
+        if os.getppid() == self.parent_pid:
+            return False
+        try:
+            os.kill(self.parent_pid, 0)
+        except OSError as e:
+            return e.errno == errno.ESRCH
+        return False
+
     def reaper_loop(self):
         """Drop finished sessions and honour the idle timeout."""
         while not self.stop_event.wait(10):
@@ -741,6 +871,11 @@ class Runner:
                         if not s.alive() and time.time() - s.last_activity > 900]
                 for sid in dead:
                     del self.sessions[sid]
+
+            if self.parent_pid is not None and self.hub_gone():
+                log("the hub that started this runner (pid %d) is gone — shutting down" % self.parent_pid)
+                self.shutdown()
+                return
 
             if self.args.idle_timeout > 0:
                 idle = time.time() - self.effective_last_activity()
@@ -763,6 +898,16 @@ class Runner:
     # the tunnel is the only one who knows the port, so it is also the one that
     # publishes it, and a reopened tunnel republishes in the same breath.
 
+    def child_env(self, env):
+        env = dict(env)
+        for name, remote_port in (("AGENT_REMOTE_LLM_PROXY", self.args.relay_llm_port),
+                                  ("AGENT_REMOTE_CONTROL_URL", self.args.relay_control_port)):
+            local_port = self.relay_service_ports.get(remote_port)
+            # Rewrite only the hub's own injected URL, never a custom endpoint.
+            if local_port and env.get(name) == "http://127.0.0.1:%d" % remote_port:
+                env[name] = "http://127.0.0.1:%d" % local_port
+        return env
+
     def relay_command(self, local_port):
         cmd = [
             "ssh", "-N",
@@ -780,19 +925,22 @@ class Runner:
             cmd += ["-i", os.path.expanduser(self.args.relay_identity)]
         # The hub cannot reach this node either, so its services arrive in two
         # legs: the hub publishes each on the relay host's loopback, and these
-        # carry them from there to ours, on the SAME port number, which is what
-        # lets a child's 127.0.0.1:<port> mean the same thing wherever it runs.
+        # carry them to allocation-specific local ports. child_env translates
+        # the injected URLs; another runner on this node cannot steal them.
         for port in (self.args.relay_llm_port, self.args.relay_control_port):
             if port:
-                cmd += ["-L", "127.0.0.1:%d:127.0.0.1:%d" % (port, port)]
-        cmd += ["-R", "0:127.0.0.1:%d" % local_port, self.args.relay_host]
+                cmd += ["-L", "127.0.0.1:%d:127.0.0.1:%d" % (self.relay_service_ports[port], port)]
+        # Pin the listener to the IPv4 loopback the hub connects to. An
+        # implicit localhost bind can succeed on IPv6 alone when another
+        # listener occupies the allocated port on IPv4.
+        cmd += ["-R", "127.0.0.1:0:127.0.0.1:%d" % local_port, self.args.relay_host]
         return cmd
 
     def open_relay(self, local_port, timeout=60):
         """
         Start the tunnel and return the port sshd allocated on the relay host.
 
-        `-R 0:` makes sshd pick a free port and announce it on one line; parsing
+        `-R 127.0.0.1:0:` makes sshd pick a free port and announce it on one line; parsing
         that is what lets several allocations (and several users) coexist without
         a hardcoded port that collides.
         """
@@ -872,6 +1020,13 @@ class Runner:
         except OSError:
             pass
 
+    def runtime_metadata(self):
+        return {key: value for key, value in (
+            ("runtimeId", getattr(self.args, "runtime_id", "")),
+            ("generation", getattr(self.args, "generation", "")),
+            ("ownerPid", getattr(self.args, "owner_pid", 0)),
+        ) if value}
+
     def write_endpoint(self, port):
         """
         Publish where we are on the shared filesystem so the hub can find us.
@@ -880,7 +1035,11 @@ class Runner:
         never read a half-written one.
         """
         path = os.path.expanduser(self.args.endpoint)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        path = os.path.abspath(path)
+        if self.args.socket:
+            require_private_directory(os.path.dirname(path))
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
         payload = {
             "protocol": PROTOCOL_VERSION,
             "node": self.node,
@@ -895,12 +1054,22 @@ class Runner:
         # this — not "port" — is what it forwards to.
         if self.relay_port:
             payload["relayPort"] = self.relay_port
-        tmp = path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w") as f:
-            json.dump(payload, f)
-            f.write("\n")
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
+        payload.update(self.runtime_metadata())
+        if self.args.socket:
+            payload["socketPath"] = self.args.socket
+        fd, tmp = tempfile.mkstemp(prefix=".endpoint-", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            st = os.lstat(path)
+            self.endpoint_identity = (st.st_dev, st.st_ino)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         log("endpoint published at %s" % path)
 
     def clear_endpoint(self):
@@ -910,7 +1079,9 @@ class Runner:
                 current = json.load(f)
             # Only remove our own record — a replacement allocation may already
             # have claimed the file during a warm handover.
-            if current.get("pid") == os.getpid():
+            st = os.lstat(path)
+            if (current.get("pid") == os.getpid() and
+                    (st.st_dev, st.st_ino) == self.endpoint_identity):
                 os.unlink(path)
         except (OSError, ValueError):
             pass
@@ -922,16 +1093,25 @@ class Runner:
         with self.sessions_lock:
             sessions = list(self.sessions.values())
             self.sessions.clear()
-        for s in sessions:
-            s.terminate()
+        terminate_all(sessions)
         self.close_relay()
         self.clear_endpoint()
+        if self.socket_identity and self.args.socket:
+            try:
+                st = os.lstat(self.args.socket)
+                if (st.st_dev, st.st_ino) == self.socket_identity:
+                    os.unlink(self.args.socket)
+            except OSError:
+                pass
 
 
 def main():
     p = argparse.ArgumentParser(description="agent-remote cluster runner")
     p.add_argument("--port", type=int, default=0, help="TCP port (0 = pick a free one)")
     p.add_argument("--socket", default="", help="private Unix socket instead of TCP (local hub runner)")
+    p.add_argument("--runtime-id", default="", help="optional external runtime identity")
+    p.add_argument("--generation", default="", help="optional runtime generation")
+    p.add_argument("--owner-pid", type=int, default=0, help="optional runtime owner process")
     p.add_argument("--bind", default="127.0.0.1", help="bind address (loopback only; reached via ssh forwarding)")
     # The hub sends explicit argv with every `open`, so this is only ever the
     # fallback for a runner started by hand. `--atom-cli` is the name the hub has
@@ -943,6 +1123,9 @@ def main():
                    help="path to the agent binary, when the hub does not name one")
     p.add_argument("--endpoint", default="~/.agent-remote/endpoint.json", help="where to publish node/port")
     p.add_argument("--idle-timeout", type=int, default=7200, help="seconds of inactivity before exiting (0 = never)")
+    p.add_argument("--parent-pid", type=int, default=0,
+                   help="end every child and exit once this process (the hub) is gone; "
+                        "for a hub-local runner, which no restarted hub re-adopts (0 = never)")
     p.add_argument("--walltime-seconds", type=int, default=0, help="allocation length, for expiresAt in heartbeats")
     p.add_argument("--job-id", default="", help="Slurm job id (defaults to $SLURM_JOB_ID)")
     p.add_argument("--relay-host", default="",
@@ -975,10 +1158,9 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
 
     try:
-        runner.serve()
+        return runner.serve() or 0
     finally:
         runner.shutdown()
-    return 0
 
 
 if __name__ == "__main__":

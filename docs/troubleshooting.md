@@ -142,6 +142,20 @@ pretending nothing is missing.
 
 ## Sessions and agents
 
+### Runner handshake times out while SSH connects
+
+A listening SSH port does not guarantee that it forwards to the runner. The hub
+waits up to ten seconds for a runner `hello` and checks the allocation's job ID
+before marking the link connected. Check the cluster job log and the relay's
+listeners if this handshake fails.
+
+For reverse transport, deploy the current `cluster/runner.py` and replace the
+old runner allocation once its agents have finished. Its reverse forward binds
+explicitly to `127.0.0.1`: an implicit `localhost` bind can succeed on IPv6 alone
+while a different IPv4 listener occupies the same port. Updating the file does
+not change an already running runner.
+
+
 ### A session is stuck on `starting` or `queued`
 
 **Why:**
@@ -258,17 +272,21 @@ When it "feels slow", the hub can tell you where the time went. It prints one
 line per reply:
 
 ```
-[timing] abcdef01 mycluster/codex 12.4s  open 0ms · send 84ms · start 213ms · first 11.9s · tail 180ms
+[timing] abcdef01 mycluster/codex 12.4s  open 0ms · workflow 0ms · model 23ms · hold 0ms · send 84ms · start 213ms · first 11.9s · tail 180ms
 ```
 
 | Part | Time spent on |
 |---|---|
 | `open` | getting a machine and starting the agent, if they weren't already running |
+| `workflow` | checking and reloading an outdated workflow extension |
+| `model` | checking the selected model and applying a change if needed |
+| `hold` | waiting until the agent can accept a prompt after compaction or other post-turn work |
 | `send` | getting your message to the agent (confirmed by the runner) |
 | `start` | until the agent starts working on it |
 | `first` | until the first text you can read |
 | `tail` | the rest of the reply |
 
+Older hub versions included `workflow`, `model`, and `hold` in `open`.
 All times are measured on the hub's clock. In the example, almost all 12.4
 seconds are `first`: the model was thinking, not the connection being slow.
 

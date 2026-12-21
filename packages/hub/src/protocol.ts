@@ -76,7 +76,52 @@ export interface TaskInfo {
 	updatedAt: number;
 }
 
+/** Input includes all cached and freshly processed input. */
+export interface TokenUsage {
+	inputTokens: number;
+	cachedInputTokens: number;
+	outputTokens: number;
+}
+
+export interface ContextUsage {
+	lastRequest?: TokenUsage;
+	sessionUsage?: TokenUsage;
+	state: "ready" | "waiting" | "compacting" | "unavailable" | "stale";
+	tokens?: number;
+	contextWindow?: number;
+	model?: string;
+	updatedAt?: number;
+	approximate?: boolean;
+}
+
+export interface NativeCodexRequest {
+ id: string | number;
+ method: string;
+ params?: Record<string, unknown>;
+ generation?: string;
+ [key: string]: unknown;
+}
+export interface NativeCodexState {
+ inheritedTurnIds?: string[];
+ subagent?: {parentThreadId:string;agentPath:string;readOnly:boolean;reason?:string};
+ /** Native child thread to Remote Agent view, retained after view removal. */
+ children?: Record<string,string>;
+ handoffAvailable?: boolean;
+ handoff?: {id:string;source:string;target:string;phase:"preparing"|"activating";error?:string};
+ threadId?: string;
+ node?: string;
+ generation?: string;
+ requests?: NativeCodexRequest[];
+ [key: string]: unknown;
+}
+
 export interface SessionSummary {
+ publicHost?: string;
+ native?: NativeCodexState;
+	contextUsage?: ContextUsage;
+ piAccounts?: Record<string, string>;
+ piAccountSwitch?: PiAccountSwitch;
+ piAccountError?: string;
 	task?: TaskInfo;
 	sessionId: string;
 	host: string;
@@ -146,6 +191,8 @@ export interface SessionSummary {
  * fresh child can be given it in.
  */
 export interface ModelOption {
+	description?: string;
+	isDefault?: boolean;
 	id: string;
 	name: string;
 	provider: string;
@@ -212,6 +259,8 @@ export interface ModelCatalogStatus {
  * than showing an empty list as if the agent had none.
  */
 export interface ModelInfo {
+	/** A usable snapshot; fresh agent metadata will follow with the same requestId. */
+	refreshing?: boolean;
 	sessionId: string;
 	models: ModelOption[];
 	available: boolean;
@@ -243,23 +292,28 @@ export interface ModelInfo {
 // ── client → hub ──────────────────────────────────────────────────────────────
 
 export type ClientMessage =
+ | { type: "native_handoff"; sessionId:string; requestId?:string; action:"move"|"retry"|"cancel" }
+ | { type: "native_reply"; generation:string; turnId?:string; sessionId: string; requestId: string | number; result: unknown }
+ | { type: "native_action"; requestId?:string; sessionId: string; action: "guardian_override" | "continue"; event?: unknown }
 	| { type: "watches_list" }
 	| { type: "watch_action"; requestId: string; watchId: string; action: "pause" | "resume" | "cancel" }
 	| { type: "watch_add"; requestId: string; kind: "session" | "slurm_job"; target: string; host?: string; sink: string; label?: string }
 	| { type: "pi_accounts" }
+	| { type: "pi_account_select"; requestId: string; sessionId: string; accountId: string; model?: string }
+ | { type: "pi_account_cancel"; requestId: string; sessionId: string }
 	| { type: "pi_account_action"; requestId: string; action: PiAccountAction }
 	| { type: "auth"; token: string }
-	| { type: "list" }
-	| { type: "create"; host: string; targetCluster?: string; cwd?: string; title?: string; agent?: AgentName }
+	| { type: "list"; rosterPatches?: boolean }
+	| { type: "create"; piAccountId?: string; host: string; targetCluster?: string; cwd?: string; title?: string; agent?: AgentName }
 	| { type: "ssh_hosts" }
 	| { type: "ssh_setup"; requestId: string; input: SshSetupInput }
 	| { type: "ssh_remove"; requestId: string; alias: string }
 	| { type: "ssh_setup_input"; requestId: string; id: string; input: string }
 	| { type: "ssh_setup_cancel"; requestId: string; id: string }
 	| { type: "codex_history_list"; requestId: string; host: string; agent?: AgentName; limit?: number; cursor?: string }
-	| { type: "codex_history_read"; requestId: string; host: string; agent?: AgentName; threadId: string; before?: number; through?: number; sessionId?: string }
-	| { type: "codex_history_steps_read"; requestId: string; host: string; agent?: AgentName; threadId: string; from: number; through: number; sessionId?: string }
-	| { type: "adopt_codex"; requestId: string; host: string; agent?: AgentName; threadId: string }
+	| { type: "codex_history_read"; source?:string; requestId: string; host: string; agent?: AgentName; threadId: string; before?: number; through?: number; sessionId?: string }
+	| { type: "codex_history_steps_read"; source?:string; requestId: string; host: string; agent?: AgentName; threadId: string; from: number; through: number; sessionId?: string }
+	| { type: "adopt_codex"; source?:string; requestId: string; host: string; agent?: AgentName; threadId: string }
 	| { type: "attach"; sessionId: string; since?: number; tail?: boolean }
 	| { type: "session_history_read"; requestId: string; sessionId: string; before: number }
 	| { type: "session_reasoning_read"; requestId: string; sessionId: string; seq: number }
@@ -281,7 +335,7 @@ export type ClientMessage =
 /** One persisted session-log entry, used both live and in history pages. */
 export type LoggedMessage =
 	| { type: "event"; sessionId: string; seq: number; ts?: number; rseq?: number; event: unknown }
-	| { type: "status"; sessionId: string; seq: number; ts?: number; state: SessionState; detail?: string };
+	| { type: "status"; sessionId: string; seq: number; ts?: number; rseq?: number; state: SessionState; detail?: string };
 
 /** A counted summary for a consecutive run of completed tools. */
 export interface HistoricalStepsMessage {
@@ -290,6 +344,7 @@ export interface HistoricalStepsMessage {
 	/** Sequence used to position this summary in the chronological stream. */
 	seq: number;
 	ts?: number;
+	endedAt?: number;
 	/** Inclusive persisted range fetched if the summary is opened. */
 	from: number;
 	through: number;
@@ -312,7 +367,9 @@ export type HistoryMessage = LoggedMessage | HistoricalStepsMessage;
  */
 export interface HostStatus {
 	name: string;
-	runner: "local" | "login" | "slurm";
+	runner: "local" | "login" | "slurm" | "mcodex";
+ publicHost?: string;
+ native?: boolean;
 	/** Whether the hub currently holds a tunnel to this host. */
 	connected: boolean;
 	/** Slurm runner observations; an outage is unknown, not a release. */
@@ -344,19 +401,37 @@ export type PiAuthNotice =
 	| { type: "device_code"; userCode: string; verificationUri: string }
 	| { type: "info"; message: string; links?: Array<{ url: string; label?: string }> }
 	| { type: "progress"; message: string };
+export interface PiSavedAccount {
+ id: string; provider: string; label: string; method: "oauth" | "api_key";
+ identity?: string; status: "connected" | "api_key" | "needs_signin" | "connection_error";
+ inUse?: Array<{ sessionId: string; title: string }>;
+}
+export interface PiAccountSwitch {
+ accountId: string; provider: string; phase: "pending" | "switching";
+ previous: Record<string, string>; previousModel?: string; model?: string; defaultModel?: boolean;
+}
 export interface PiAccountsState {
+ capabilities?: { savedAccounts: true };
+ accounts?: PiSavedAccount[];
+ externalProviders?: string[];
+ defaults?: Record<string, string>;
+ legacy?: Record<string, string>;
 	available: boolean;
 	unavailableReason?: string;
 	version?: string;
 	providers: Array<{ id: string; name: string; credential?: "oauth" | "api_key"; methods: Array<{ id: "oauth" | "api_key"; label: string }> }>;
-	operation?: { id: string; provider: string; running: boolean; message: string; notices: PiAuthNotice[]; prompt?: PiLoginPrompt };
+	operation?: { id: string; provider: string; accountId?: string; running: boolean; message: string; notices: PiAuthNotice[]; prompt?: PiLoginPrompt };
 	error?: string;
 	/** Host/agent pairs running this Pi with the user's own credentials. */
-	hosts?: Array<{ host: string; agent: string }>;
+	hosts?: Array<{ host: string; agent: string; model?: string }>;
 	/** Whether Pi has at least one model it can use. Absent while unknown. */
 	ready?: boolean;
 }
 export type PiAccountAction =
+ | { action: "add"; provider: string; method: "oauth" | "api_key"; label?: string }
+ | { action: "reconnect"; accountId: string }
+ | { action: "rename"; accountId: string; label: string }
+ | { action: "default" | "remove"; accountId: string }
 	| { action: "login"; provider: string; method: "oauth" | "api_key" }
 	| { action: "logout"; provider: string }
 	| { action: "input"; id: string; promptId: string; value: string }
@@ -388,6 +463,7 @@ export type ServerMessage =
 	| { type: "host_status"; hosts: HostStatus[] }
 	| { type: "ssh_hosts"; targets: SshTarget[]; operation?: SshSetupState; sshAgentHosts: Array<{ host: string; agent: string }> }
 	| { type: "sessions"; sessions: SessionSummary[] }
+	| { type: "sessions_patch"; rows: Array<SessionSummary | [start: number, count: number]> }
 	| { type: "created"; sessionId: string; host: string; targetCluster?: string; cwd: string; title?: string; agent?: AgentName; history?: CodexHistoryBinding }
 	| { type: "codex_history_page"; requestId: string; host: string; agent?: AgentName; threads: CodexThread[]; nextCursor?: string; hasMore: boolean }
 	| { type: "codex_history_chunk"; requestId: string; host: string; threadId: string; entries: ProjectedEntry[]; through: number; olderCursor?: number; hasOlder: boolean }
@@ -396,16 +472,15 @@ export type ServerMessage =
 	| { type: "session_reasoning"; requestId: string; sessionId: string; seq: number; blocks: Array<{ index: number; text: string }> }
 	| { type: "session_steps"; requestId: string; sessionId: string; from: number; through: number; entries: LoggedMessage[]; omitted: number }
 	/**
-	 * `rseq` is the runner sequence number the line carried — the hub's resume
-	 * cursor against the runner, recorded so it survives a hub restart. See
-	 * SessionLog's constructor. Clients ignore it; it rides along because the log
-	 * entry and the wire message are the same object.
+	 * `rseq` is the hub's resume cursor for the current runner child. An open
+	 * status can establish a new cursor before the first event arrives.
+	 * Clients ignore it. The wire message and log entry share one format.
 	 */
 	| HistoryMessage
 	| { type: "attached"; sessionId: string; since: number; seq: number; gap: boolean; busy: boolean; before?: number; hasOlder?: boolean; trimmed?: boolean }
 	| { type: "prompt_accepted"; requestId?: string; sessionId: string; seq: number }
 	| ({ type: "models" } & ModelInfo)
-	| { type: "error"; message: string; sessionId?: string; requestId?: string }
+	| { type: "error"; code?: string; message: string; sessionId?: string; requestId?: string }
 	| { type: "pong" };
 
 /**
@@ -437,6 +512,7 @@ export type LoggedMessageInput = LoggedMessage extends infer T
 export type ControlRequest =
 	| { op: "sessions_list" }
 	| { op: "session_hello"; version: string }
+	| { op: "session_set_title"; title: string }
 	/**
 	 * What `host` can actually be delegated to, and at what effort.
 	 *
@@ -596,6 +672,7 @@ export interface ProjectedEntry {
 	/** Hub seq of the logged entry this came from. */
 	seq: number;
 	ts?: number;
+	endedAt?: number;
 	kind: "user" | "assistant" | "thinking" | "tool" | "status" | "notice" | "steps";
 	text: string;
 	/** Present only on a body-free Codex history step group. */
@@ -616,7 +693,8 @@ export type ControlErrorCode =
 
 export type ControlResponse =
 	| { ok: true; op: "sessions_list"; sessions: SessionSummary[] }
-	| { ok: true; op: "session_hello"; version: string }
+	| { ok: true; op: "session_hello"; version: string; needsTitle: boolean }
+	| { ok: true; op: "session_set_title"; title?: string; updated: boolean }
 	| { ok: true; op: "session_start"; sessionId: string; host: string; cwd: string; agent?: AgentName; model?: string; effort?: ReasoningLevel; watchId?: string }
 	| {
 			ok: true;
@@ -647,8 +725,8 @@ export type ControlResponse =
 
 export type RunnerCommand =
 	| { type: "hello" }
-	| { type: "open"; sessionId: string; cwd: string; env?: Record<string, string>; argv?: string[] }
-	| { type: "attach"; sessionId: string; since: number }
+	| { type: "open"; sessionId: string; cwd: string; env?: Record<string, string>; argv?: string[]; attachOnly?: boolean }
+	| { type: "attach"; sessionId: string; since: number; replayComplete?: boolean }
 	/**
 	 * `id` asks the runner to confirm the line reached the child's stdin.
 	 *
@@ -674,7 +752,8 @@ export interface RunnerSessionInfo {
 
 export type RunnerMessage =
 	| { type: "hello"; protocol: number; jobId: string; node: string; expiresAt: number | null; pid: number; sessions: RunnerSessionInfo[] }
-	| { type: "opened"; sessionId: string; pid: number; resumed: boolean; seq: number }
+	| { type: "opened"; sessionId: string; pid: number; resumed: boolean; seq: number; replayOnly?: boolean }
+	| { type: "replay_complete"; sessionId: string; alive: boolean; exitCode: number | null }
 	| { type: "attached"; sessionId: string; since: number; gap: boolean; count: number; alive: boolean; exitCode: number | null }
 	| { type: "line"; sessionId: string; seq: number; line: string }
 	| { type: "stderr"; sessionId: string; text: string }
@@ -699,6 +778,10 @@ export type RunnerMessage =
 
 /** Where a runner is listening, as published to the cluster's shared filesystem. */
 export interface RunnerEndpoint {
+ socketPath?: string;
+ runtimeId?: string;
+ generation?: string;
+ ownerPid?: number;
 	protocol: number;
 	node: string;
 	port: number;

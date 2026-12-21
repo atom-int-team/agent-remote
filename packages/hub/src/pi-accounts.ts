@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { DEFAULT_STATE_DIR } from "./config.js";
@@ -18,6 +18,36 @@ const IDLE_MS = 10 * 60_000;
 
 /** One bridge per Unix user's hub. All state is ephemeral; secrets go to stdin only. */
 export class PiAccounts {
+ modelForHost: (host: string, agent: string) => string | undefined = () => undefined;
+ inUse: (id: string) => Array<{sessionId: string; title: string}> = () => [];
+ manages(host: string, agent: string): boolean { return !!this.installation && !!this.state.hosts?.some(p => p.host === host && p.agent === agent); }
+ async bindings(host: string, agent: string, inherited?: Record<string, string>, accountId?: string): Promise<Record<string, string> | undefined> {
+  if (!this.manages(host, agent)) return undefined;
+  if (!this.state.accounts) await this.recheck();
+  if (!this.state.accounts) throw new Error("Pi accounts are still loading. Try again.");
+  const bindings = { ...this.state.defaults, ...inherited };
+  if (accountId) { const account = this.account(accountId); bindings[account.provider] = accountId; }
+  return bindings;
+ }
+ account(id: string) {
+  if (id.startsWith("external:") && this.state.externalProviders?.includes(id.slice(9))) return { id, provider: id.slice(9), label: "Externally managed", method: "api_key" as const, status: "api_key" as const };
+  const account = this.state.accounts?.find(a => a.id === id);
+  if (!account) throw new Error("This saved account is unavailable. Refresh Pi accounts.");
+  return account;
+ }
+ launcher(bindings: Record<string, string>, argv: string[]): string[] {
+  if (!this.installation) throw new Error("Pi is unavailable.");
+  return [this.installation.node, join(repoRoot(), "scripts/pi-runtime.mjs"), this.installation.packageRoot, this.stateDir, JSON.stringify(bindings), ...argv.slice(1)];
+ }
+ async check(bindings: Record<string, string>, model: string, cwd: string): Promise<void> {
+  const argv = this.launcher(bindings, ["pi", "--check-model", model]);
+  await new Promise<void>((resolve, reject) => execFile(argv[0]!, argv.slice(1), { cwd, timeout: 25_000, maxBuffer: 128 * 1024 }, (error, stdout) => {
+   if (error) return reject(new Error("Could not check this account. Check its sign-in or connection and try again."));
+   try { const result = JSON.parse(stdout); if (!result.available) throw new Error(); resolve(); }
+   catch { reject(new Error("This model is not available for the selected account. Choose another model or reconnect the account.")); }
+  }));
+ }
+
 	private child?: ChildProcessWithoutNullStreams;
 	private listeners = new Set<() => void>();
 	private timeout?: NodeJS.Timeout;
@@ -34,7 +64,7 @@ export class PiAccounts {
 	) {
 		this.state = { available: Boolean(installation), version: installation?.version, providers: [], hosts: installation ? hosts : [] };
 	}
-	snapshot(): PiAccountsState { return structuredClone(this.state); }
+	snapshot(): PiAccountsState { const state = structuredClone(this.state); state.hosts?.forEach(h => h.model = this.modelForHost(h.host, h.agent)); state.accounts?.forEach(a => a.inUse = this.inUse(a.id)); return state; }
 	subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 	private changed(): void { for (const fn of this.listeners) fn(); }
 	private send(message: unknown): void { this.child?.stdin.write(JSON.stringify(message) + "\n"); }
@@ -63,7 +93,7 @@ export class PiAccounts {
 		if (this.child) { this.send({ action: "status" }); return; }
 		this.state.error = undefined;
 		this.stopping = false;
-		const child = spawn(this.installation.node, [join(repoRoot(), "scripts/pi-auth.mjs"), this.installation.packageRoot], {
+		const child = spawn(this.installation.node, [join(repoRoot(), "scripts/pi-auth.mjs"), this.installation.packageRoot, this.stateDir], {
 			stdio: "pipe", env: { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: "1" },
 		});
 		this.child = child;
@@ -141,18 +171,26 @@ export class PiAccounts {
 	act(action: PiAccountAction): void {
 		if (!this.installation || !this.child) throw new Error("Refresh Pi accounts before signing in.");
 		clearTimeout(this.idle);
-		if (action.action === "login" || action.action === "logout") {
-			if (this.state.operation?.running) throw new Error("Finish or cancel the current Pi sign-in first.");
-			const provider = this.state.providers.find(p => p.id === action.provider);
-			if (!provider || (action.action === "login" && !provider.methods.some(m => m.id === action.method))) throw new Error("Unknown Pi provider or login method.");
-			const id = randomUUID();
-			this.state.error = undefined;
-			this.state.operation = { id, provider: provider.id, running: true, message: action.action === "logout" ? "Signing out…" : "Starting sign-in…", notices: [] };
-			clearTimeout(this.timeout);
-			this.timeout = setTimeout(() => this.fail("Pi sign-in timed out. Please try again."), 11 * 60_000);
-			this.timeout.unref();
-			this.send({ ...action, id });
+        if (action.action === "login" || action.action === "logout") throw new Error("Refresh the app to manage saved accounts. Existing logins were not changed.");
+        if (["add", "reconnect", "rename", "default", "remove"].includes(action.action)) {
+            if (this.state.operation?.running) throw new Error("Finish or cancel the current operation first.");
+            if (action.action === "input" || action.action === "cancel") return;
+            const account = "accountId" in action ? this.account(action.accountId) : undefined;
+            if (account?.id.startsWith("external:") && action.action !== "default") throw new Error("Environment credentials are managed outside this app.");
+            const provider = this.state.providers.find(p => p.id === (action.action === "add" ? action.provider : account?.provider));
+            const method = action.action === "add" ? action.method : account?.method;
+            if (!provider || ((action.action === "add" || action.action === "reconnect") && !provider.methods.some(m => m.id === method))) throw new Error("Unknown provider or login method.");
+            if (action.action === "remove" && this.inUse(action.accountId).length) throw new Error("This account is used by live chats. Switch or archive those chats before removing it.");
+            if (action.action === "rename" && (typeof action.label !== "string" || !action.label.trim() || action.label.length > 80)) throw new Error("Enter an account name of 1–80 characters.");
+            const id = randomUUID();
+            this.state.error = undefined;
+            this.state.operation = { id, provider: provider.id, accountId: account?.id, running: true, message: action.action === "add" || action.action === "reconnect" ? "Starting sign-in…" : "Updating account…", notices: [] };
+            clearTimeout(this.timeout);
+            this.timeout = setTimeout(() => this.fail("Pi sign-in timed out. Please try again."), 11 * 60_000);
+            this.timeout.unref();
+            this.send({ ...action, id, provider: provider.id, method });
 		} else {
+			if (action.action !== "input" && action.action !== "cancel") throw new Error("Unknown account action");
 			const operation = this.state.operation;
 			if (!operation?.running || action.id !== operation.id) throw new Error("That Pi sign-in has finished.");
 			if (action.action === "input") {
@@ -169,6 +207,11 @@ export class PiAccounts {
 	private receive(message: Record<string, any>): void {
 		if (message.type === "providers") {
 			this.state.providers = message.providers;
+            this.state.capabilities = { savedAccounts: true };
+            this.state.accounts = message.accounts;
+            this.state.externalProviders = message.externalProviders;
+            this.state.defaults = message.defaults;
+            this.state.legacy = message.legacy;
 			this.state.ready = typeof message.ready === "boolean" ? message.ready : undefined;
 			if (!this.state.operation?.running) {
 				clearTimeout(this.timeout);
@@ -191,6 +234,8 @@ export class PiAccounts {
 				operation.prompt = undefined;
 				operation.notices = []; // Expired authorization URLs/device codes are not history.
 				operation.message = message.message;
+                if (message.failed) this.state.error = message.message;
+                if (message.accountId) operation.accountId = message.accountId;
 				clearTimeout(this.timeout);
 				this.scheduleIdle();
 			}

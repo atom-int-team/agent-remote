@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const dir = mkdtempSync(join(tmpdir(), "pi-catalog-"));
 const helper = join(dir, "catalog.py");
-const fixture = { models: [{ id: "gpt-6-astra", name: "GPT-6 Astra", contextWindow: 272000, input: ["text", "image"], reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultReasoning: "medium", reasoningDescriptions: { medium: "Balanced" } }], catalog: { source: "live", fetchedAt: Date.now(), stale: false } };
+const fixture = { models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", contextWindow: 272000, input: ["text", "image"], reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultReasoning: "medium", reasoningDescriptions: { medium: "Balanced" } }], catalog: { source: "live", fetchedAt: Date.now(), stale: false } };
 // print JSON text, not Python's dictionary representation.
 writeFileSync(helper, `print(${JSON.stringify(JSON.stringify(fixture))})\n`);
 // OAuth-shaped, because that is the only sign-in Pi counts for openai-codex: an
@@ -62,18 +62,23 @@ try {
   assert.ok(commands.data.commands.some((command) => command.name === "agent-remote-models" && command.source === "extension"));
   const listed = await request("extension", { action: "list", refresh: true });
   assert.equal(listed.success, true, JSON.stringify(listed));
-  const astra = listed.data.models.find((model) => model.id === "gpt-6-astra");
+  const astra = listed.data.models.find((model) => model.id === "gpt-6.2-astra");
   assert.ok(astra, JSON.stringify(listed));
   assert.deepEqual(astra.reasoningLevels, ["low", "medium", "high", "xhigh"]);
   assert.equal(astra.defaultReasoning, "medium");
   assert.equal(astra.thinkingLevelMap.off, null);
-  const selected = await request("extension", { action: "select", provider: "openai-codex", modelId: "gpt-6-astra", reasoning: "high" });
+  const selected = await request("extension", { action: "select", provider: "openai-codex", modelId: "gpt-6.2-astra", reasoning: "high" });
   assert.equal(selected.success, true, JSON.stringify(selected));
   const state = (await request("get_state")).data;
-  assert.equal(state.model.id, "gpt-6-astra");
+  assert.equal(state.model.id, "gpt-6.2-astra");
   assert.equal(state.thinkingLevel, "high");
+  assert.equal(state.model.contextWindow, 272000);
+  fixture.models[0].contextWindow = 335000;
+  writeFileSync(helper, `print(${JSON.stringify(JSON.stringify(fixture))})\n`);
   const refreshed = await request("extension", { action: "list", refresh: true });
-  assert.equal(refreshed.data.models.filter((m) => m.id === "gpt-6-astra").length, 1);
+  assert.equal(refreshed.data.contextWindowUpdated, true);
+  assert.equal((await request("get_session_stats")).data.contextUsage.contextWindow, 335000);
+  assert.equal(refreshed.data.models.filter((m) => m.id === "gpt-6.2-astra").length, 1);
   assert.equal((await request("get_state")).data.thinkingLevel, "high");
   assert.ok(!messages.some((m) => m.type === "message_start" || m.type === "agent_start"));
   console.log("PASS real Pi catalog refresh, capability filtering, selection, and no LLM turn");

@@ -17,7 +17,7 @@
  *    far, and a table with no body rows renders as its header.
  */
 
-import { renderToString } from "katex";
+import { copyButton } from "../clipboard.js";
 
 /** Sentinel for stashed HTML. Stripped from input, so it cannot be forged. */
 const MARK = "\u0000";
@@ -32,13 +32,13 @@ export function escapeHtml(text: string): string {
 }
 
 /** Render markdown to HTML. The only entry point; everything else is private. */
-export function formatText(text: string): string {
-	return blocks(text.replace(/\r\n?/g, "\n").replace(/\u0000/g, "").split("\n"));
+export function formatText(text: string, { copyCode = false } = {}): string {
+	return blocks(text.replace(/\r\n?/g, "\n").replace(/\u0000/g, "").split("\n"), copyCode);
 }
 
 /* ── blocks ─────────────────────────────────────────────────────────────── */
 
-function blocks(lines: string[]): string {
+function blocks(lines: string[], copyCode: boolean): string {
 	const at = (n: number) => lines[n] ?? "";
 	let out = "";
 	let i = 0;
@@ -62,7 +62,8 @@ function blocks(lines: string[]): string {
 			while (i < lines.length && !close.test(at(i))) body.push(at(i++));
 			if (i < lines.length) i++;
 			const lang = (fence[2] ?? "").trim().split(/\s+/)[0] ?? "";
-			out += `<pre class="code"${lang ? ` data-lang="${escapeHtml(lang)}"` : ""}><code>${escapeHtml(body.join("\n"))}</code></pre>`;
+			const pre = `<pre class="code"${lang ? ` data-lang="${escapeHtml(lang)}"` : ""}><code>${escapeHtml(body.join("\n"))}</code></pre>`;
+			out += copyCode && body.length ? `<div class="code-snippet"><div class="copy-heading"><span>${escapeHtml(lang)}</span>${copyButton("code")}</div>${pre}</div>` : pre;
 			continue;
 		}
 
@@ -96,7 +97,7 @@ function blocks(lines: string[]): string {
 			// A line without `>` still continues the quote until a blank line:
 			// agents wrap quoted text and only mark its first line.
 			while (i < lines.length && at(i).trim()) quoted.push(at(i++).replace(/^ {0,3}> ?/, ""));
-			out += `<blockquote>${blocks(quoted)}</blockquote>`;
+			out += `<blockquote>${blocks(quoted, copyCode)}</blockquote>`;
 			continue;
 		}
 
@@ -108,7 +109,7 @@ function blocks(lines: string[]): string {
 		}
 
 		if (matchItem(line)) {
-			const list = parseList(lines, i);
+			const list = parseList(lines, i, copyCode);
 			out += list.html;
 			i = list.next;
 			continue;
@@ -166,7 +167,7 @@ function matchItem(line: string): ItemStart | undefined {
 	};
 }
 
-function parseList(lines: string[], start: number): { html: string; next: number } {
+function parseList(lines: string[], start: number, copyCode: boolean): { html: string; next: number } {
 	const first = matchItem(lines[start] ?? "") as ItemStart;
 	const items: string[][] = [];
 	let current: string[] = [first.text];
@@ -218,17 +219,17 @@ function parseList(lines: string[], start: number): { html: string; next: number
 
 	const tag = first.ordered ? "ol" : "ul";
 	const attr = first.ordered && first.number !== 1 ? ` start="${first.number}"` : "";
-	return { html: `<${tag}${attr}>${items.map(renderItem).join("")}</${tag}>`, next: i };
+	return { html: `<${tag}${attr}>${items.map(item => renderItem(item, copyCode)).join("")}</${tag}>`, next: i };
 }
 
-function renderItem(item: string[]): string {
+function renderItem(item: string[], copyCode: boolean): string {
 	// `- [x] done`: a checklist should read as one on a phone, or not at all.
 	const task = /^\[([ xX])\][ \t]+(.*)$/.exec(item[0] ?? "");
-	if (!task) return `<li>${blocks(item)}</li>`;
+	if (!task) return `<li>${blocks(item, copyCode)}</li>`;
 	const box = task[1] === " " ? "☐" : "☑";
 	// The body is boxed off rather than left loose beside the mark: its content
 	// is block-level, and a wrapped line has to hang under the text, not the box.
-	const body = blocks([task[2] ?? "", ...item.slice(1)]);
+	const body = blocks([task[2] ?? "", ...item.slice(1)], copyCode);
 	return `<li class="task"><span class="check">${box}</span><div class="task-body">${body}</div></li>`;
 }
 
@@ -356,17 +357,44 @@ function inline(text: string): string {
 	return out;
 }
 
-function renderMath(source: string, display: boolean): string {
-	let html: string;
+type MathRenderer = typeof import("katex").renderToString;
+let mathRenderer: MathRenderer | undefined;
+let mathReady: Promise<void> | undefined;
+
+/** Callers that need fully typeset HTML on their first synchronous render can await this. */
+export function loadMathRenderer(): Promise<void> {
+	return mathReady ??= import("katex").then(({ renderToString }) => {
+		mathRenderer = renderToString;
+		// Upgrade the escaped TeX even if its transcript or file preview is
+		// already idle, or if its markup is only mounted after the import.
+		if (typeof customElements !== "undefined" && !customElements.get("ar-pending-math")) {
+			customElements.define("ar-pending-math", class extends HTMLElement {
+				connectedCallback(): void {
+					const display = this.parentElement?.classList.contains("math-display") === true;
+					this.outerHTML = typeset(renderToString, this.textContent ?? "", display);
+				}
+			});
+			document.dispatchEvent(new Event("ar-math-ready"));
+		}
+	}, () => { /* An unavailable chunk leaves readable TeX in place. */ });
+}
+
+function typeset(render: MathRenderer, source: string, display: boolean): string {
 	try {
-		html = renderToString(source, {
+		return render(source, {
 			output: "mathml", displayMode: display, trust: false,
 			throwOnError: true, strict: "ignore", maxExpand: 1000, maxSize: 20,
 		});
 	} catch {
 		// Incomplete streaming input or unsupported TeX still remains readable.
-		html = `<span class="math-fallback">${escapeHtml(source)}</span>`;
+		return `<span class="math-fallback">${escapeHtml(source)}</span>`;
 	}
+}
+
+function renderMath(source: string, display: boolean): string {
+	if (!mathRenderer) void loadMathRenderer();
+	const html = mathRenderer ? typeset(mathRenderer, source, display)
+		: `<ar-pending-math class="math-fallback">${escapeHtml(source)}</ar-pending-math>`;
 	return `<span class="math-${display ? "display" : "inline"}">${html}</span>`;
 }
 

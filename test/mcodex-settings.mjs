@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {loadConfig} from '../packages/hub/dist/config.js';
+import {SessionRegistry} from '../packages/hub/dist/session-registry.js';
+const dir=mkdtempSync(join(tmpdir(),'mc-settings-'));let registry;
+try {
+ const path=join(dir,'config.toml');
+ writeFileSync(path,'[pi]\nenabled=false\n[llm]\nproxy=false\n[hosts.lab]\nrunner="slurm"\nssh_alias="lab"\npartition="agent"\nmcodex_nodes=["cnode04","cnode05"]\n');
+ const config=loadConfig(path);config.stateDir=dir;
+ registry=new SessionRegistry(config,()=>{});
+ await assert.rejects(registry.create({host:'lab@cnode04',agent:'codex',model:'openai/model-a',deferStart:true}),/after the session connects/);
+ const session=await registry.create({host:'lab@cnode04',agent:'codex',deferStart:true});
+ const id=session.meta.sessionId;
+ const dormant=await registry.models(id);
+ assert.equal(dormant.hostDefault,undefined);
+ assert.equal(dormant.resolved,undefined);
+ assert.equal(dormant.pinned,undefined);
+ assert.equal(registry.hostStatuses().find(row=>row.name==='lab@cnode04').node,'cnode04');
+ config.hosts.lab.mcodexNodes=undefined; // Catalog ownership is verified by the native write/service tests.
+ session.state='running';registry.opened.add(id);
+ let model='model-a',reasoning='medium',mode='success',defaults=0;
+ const commands=[];
+ registry.modelPrefs.setHost=()=>{defaults++};
+ const available=['model-a','model-b','model-c'].map(id=>({id:'openai/'+id,name:id,provider:'openai',reasoning:true,reasoningLevels:['medium','high','max']}));
+ registry.models=async()=>({sessionId:id,models:available,current:'openai/'+model,reasoning,available:true,reasoningLevels:['medium','high','max']});
+ registry.rpc=async(_id,command)=>{
+  if(command.type==='get_state') return {success:true,data:{model:{provider:'openai',id:model},thinkingLevel:reasoning}};
+  commands.push(command);
+  if(mode==='refuse') return {success:false,error:'Native busy state changed'};
+  model=mode==='mismatch' ? 'model-c' : command.modelId;reasoning=command.reasoning;
+  return {success:true,data:{}};
+ };
+ await registry.setModel(id,'openai/model-b:high');
+ assert.deepEqual(commands.at(-1),{type:'set_model',provider:'openai',modelId:'model-b',reasoning:'high'});
+ await registry.setReasoning(id,'max');
+ assert.equal(commands.at(-1).modelId,'model-b');assert.equal(commands.at(-1).reasoning,'max');
+ assert.equal(session.meta.model,undefined,'native settings never become an unapplied hub spawn pin');
+ assert.equal(defaults,0,'native conversation settings never persist a hub host default');
+ mode='mismatch';commands.length=0;
+ await assert.rejects(registry.setModel(id,'openai/model-a:high'),/changed concurrently/);
+ assert.equal(commands.length,1,'concurrent native settings never trigger a stale rollback');
+ assert.equal(commands[0].modelId,'model-a');
+ assert.equal(model,'model-c');
+ mode='refuse';commands.length=0;
+ await assert.rejects(registry.setModel(id,'openai/model-b:high'),/busy state changed/);
+ assert.equal(commands.length,1,'a native refusal never restores old shared settings');
+ await assert.rejects(registry.setModel(id,'openai/model-b',true),/conversation only/);
+ assert.equal(defaults,0);
+ console.log('mcodex settings: passed');
+} finally {await registry?.shutdown();rmSync(dir,{recursive:true,force:true});}

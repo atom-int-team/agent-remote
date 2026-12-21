@@ -18,7 +18,7 @@ const registry = { subscribe: () => () => { }, subscribeRoster: () => () => { },
 const config = { stateDir, hosts: { lab: { runner: 'slurm', sshAlias: 'fake' } }, watches: { enabled: true, minIntervalSeconds: 60, defaultIntervalSeconds: 120, maxHours: 48, maxLive: 32, maxPerSession: 8, outputBytes: 2048, failuresBeforeAlarm: 3 } };
 // squeue as a cluster prints a queued job under SLURM_TIME_FORMAT=%s: its expected start, then the reason already in parentheses.
 const startsAt = Math.floor(Date.now() / 1000) + 3 * 3600;
-const exec = async () => ({ code: 0, stdout: `PENDING|0:00|${startsAt}|(Resources)\n`, stderr: '' });
+const exec = async () => ({ code: 0, stdout: `88403|PENDING|0:00|${startsAt}|(Resources)\n`, stderr: '' });
 const watches = new WatchRegistry({ config, registry, notifier: { webhookConfigured: true, canReachUser: true, deliver: async () => { } }, log: () => { }, exec });
 const seed = watches.create({ kind: 'slurm_job', host: 'lab', spec: { jobId: '88403' }, sink: 'session:' + id, sessionId: id, label: 'CNH training <review>' });
 watches.get(seed.id).nextPollAt = 0; await watches.tick();

@@ -138,9 +138,9 @@ command = ["python3", "~/agent-remote/cluster/codex-rpc-shim.py",
            "--codex", "~/.local/bin/codex", "--sandbox", "workspace-write"]
 ```
 
-Codex also comes with a model list for the picker (`openai/gpt-5.6-sol`,
-`openai/gpt-5.6-terra`, `openai/gpt-5.6-luna`) and reasoning levels from `low`
-to `ultra`, used when it can't report its own.
+The built-in Codex picker includes GPT-6.2 Sol and Astra and GPT-5.6 Sol, Terra,
+and Luna when the agent cannot report its own catalog. A running agent supplies
+the reasoning levels available for each model.
 
 ## Per host, and several per host
 
@@ -184,15 +184,15 @@ from the chat's working folder, not from the repository.
 
 ## Models
 
-The message box shows which model and **reasoning effort** (how hard the model
-thinks before answering) the chat uses. Open either picker to:
+Click the model name on the left of the message box to open the model list. The
+checkmark shows the active model. Choose a row, or type a name to filter the
+list across providers. Arrow keys move between choices and Enter selects one.
+When a default is known, the **Default** shortcut names the model it selects.
 
-- search the available models;
-- **Refresh** the list;
-- choose **Model default** to use the model's own recommended effort;
-- enter **Custom model…** as `provider/id`, for a model not in the list.
-
-Only the efforts that both the model and the agent support are offered.
+Click the effort beside the model to open the reasoning list and choose a level.
+Open **Model options** (•••) in the model list to refresh the catalog,
+filter by provider where available, enter a custom `provider/id`, or set a
+default for new sessions. Hover over a model for its description when available.
 
 ### When an agent can't list its models
 

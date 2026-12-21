@@ -9,7 +9,11 @@ import { join } from "node:path";
 const dir = mkdtempSync(join(tmpdir(), "ar-math-"));
 try {
   await build({ entryPoints: ["packages/client/src/render/markdown.ts"], outfile: join(dir, "markdown.mjs"), format: "esm", bundle: true, logLevel: "silent" });
-  const { formatText } = await import(join(dir, "markdown.mjs"));
+  const { formatText, loadMathRenderer } = await import(join(dir, "markdown.mjs"));
+  const cold = formatText(String.raw`Display \(<img onerror=alert(1)>\) while loading.`);
+  assert.match(cold, /class="math-fallback">&lt;img onerror=alert\(1\)&gt;</);
+  assert.ok(!cold.includes("<img"));
+  await loadMathRenderer();
   const notation = formatText(String.raw`Only **\(7\times10^{-8}\) eV/atom** differs.`);
   assert.match(notation, /<strong><span class="math-inline">/);
   assert.match(notation, /<msup>/);

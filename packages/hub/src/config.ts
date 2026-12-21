@@ -22,7 +22,7 @@ import { isReasoningLevel } from "./model-prefs.js";
 import { DEFAULT_AGENT, type AgentName, type ReasoningLevel } from "./protocol.js";
 import { discoverHubPi, type HubPi } from "./shared-pi.js";
 
-export type RunnerMode = "local" | "login" | "slurm";
+export type RunnerMode = "local" | "login" | "slurm" | "mcodex";
 
 /**
  * How the hub reaches a runner on a compute node.
@@ -38,6 +38,15 @@ export type RunnerMode = "local" | "login" | "slurm";
 export type SlurmTransport = "proxyjump" | "reverse";
 
 export interface HostConfig {
+ mcodexNodes?: string[];
+ mcodexLoginHost?: string;
+ mcodexNewSessions?:boolean;
+ /** Development gate until the installed daemon passes handoff acceptance. */
+ mcodexHandoff?: boolean;
+ mcodexPython?:string;
+ mcodexNode?: string;
+ mcodexEnsurePath?: string;
+ publicHost?: string;
 	/** This host uses personal provider credentials rather than the hub proxy. */
 	ownCredentials?: boolean;
 	name: string;
@@ -276,6 +285,8 @@ export interface Config {
 		idleTimeoutMinutes: number;
 		/** How long after the last activity a host still counts as in use. */
 		idleGraceMinutes: number;
+		/** Archive inactive conversations after this many hours; zero disables it. */
+		autoArchiveHours: number;
 		heartbeatSeconds: number;
 	};
 	/**
@@ -636,7 +647,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): Config {
 		const where = `hosts.${name}`;
 		const t = asRecord(value, where);
 		const runner = str(t, "runner", where) as RunnerMode;
-		if (runner !== "local" && runner !== "login" && runner !== "slurm") {
+		if (runner !== "local" && runner !== "login" && runner !== "slurm" && runner !== "mcodex") {
 			throw new ConfigError(`[${where}] runner must be "local", "login" or "slurm" (got "${runner}")`);
 		}
 		// A local runner has nothing to ssh to; every other mode must name an alias.
@@ -666,9 +677,16 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): Config {
 			jobName: str(t, "job_name", where, "remote"),
 			agent,
 			agentDefs,
+            mcodexNewSessions: bool(t,"mcodex_new_sessions",where,true),
+            mcodexHandoff: bool(t,"mcodex_handoff",where,false),
+            mcodexPython: t.mcodex_python === undefined ? "python3" : str(t,"mcodex_python",where),
+            mcodexNodes: t.mcodex_nodes === undefined ? undefined : strArray(t, "mcodex_nodes", where),
+            mcodexLoginHost: t.mcodex_login_host === undefined ? undefined : str(t, "mcodex_login_host", where),
+            mcodexEnsurePath: t.mcodex_ensure_path === undefined ? undefined : str(t, "mcodex_ensure_path", where),
+            mcodexNode: t.mcodex_node === undefined ? undefined : str(t, "mcodex_node", where),
 		};
 
-		if (runner === "slurm") {
+		if (runner === "slurm" || runner === "mcodex") {
 			const transport = str(t, "transport", where, "proxyjump");
 			if (transport !== "proxyjump" && transport !== "reverse") {
 				throw new ConfigError(`[${where}] transport must be "proxyjump" or "reverse" (got "${transport}")`);
@@ -685,6 +703,26 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): Config {
 		}
 		hosts[name] = host;
 	}
+
+    // Hidden node identities keep native thread/ownership state node scoped.
+    for (const host of Object.values(hosts)) {
+        if (host.mcodexLoginHost !== undefined && (host.mcodexLoginHost === "base" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(host.mcodexLoginHost))) {
+            fail(`host ${host.name}: invalid mcodex_login_host`);
+        }
+        if (!host.mcodexNodes?.length) continue;
+        if (host.runner === "local") fail(`host ${host.name}: mcodex_nodes requires an SSH host`);
+        if (new Set(host.mcodexNodes).size !== host.mcodexNodes.length) fail(`host ${host.name}: duplicate mcodex node`);
+        for (const node of host.mcodexNodes) {
+            if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(node)) fail(`host ${host.name}: invalid mcodex node`);
+            const name = `${host.name}@${node}`;
+            if (hosts[name]) fail(`hidden mcodex host ${name} conflicts with a configured host`);
+            const codex = host.agentDefs.codex!;
+            hosts[name] = { ...host, name, runner: "mcodex", publicHost: host.name, mcodexNode: node,
+                mcodexNodes: undefined, jobName: "codex", ownCredentials: true, agent: "codex",
+                agentDefs: { codex: { ...codex, command: [host.mcodexPython ?? "python3", "~/.agent-remote/bin/codex-app-server-shim.py"],
+                    modelArgs: [], systemPromptArgs: [], resumeArgs: [["--thread", "{resume}"]], sshTargets: false } } };
+        }
+    }
 
 	const hubPiHosts: Array<{ host: string; agent: string }> = [];
 	if (hubPi) {
@@ -743,6 +781,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): Config {
 			renewBeforeMinutes: num(supTable, "renew_before_minutes", "supervision", 15),
 			idleTimeoutMinutes: num(supTable, "idle_timeout_minutes", "supervision", 120),
 			idleGraceMinutes: num(supTable, "idle_grace_minutes", "supervision", 30),
+			autoArchiveHours: num(supTable, "auto_archive_hours", "supervision", 0),
 			heartbeatSeconds: num(supTable, "heartbeat_seconds", "supervision", 20),
 		},
 		agents,
@@ -759,7 +798,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): Config {
 			readBytes: num(controlTable, "read_bytes", "agent_control", 32768),
 		},
 		notify: {
-			enabled: bool(notifyTable, "enabled", "notify", false),
+			enabled: bool(notifyTable, "enabled", "notify", true),
 			webhookUrl: notifyTable.webhook_url === undefined ? undefined : str(notifyTable, "webhook_url", "notify"),
 			webhookFormat: str(notifyTable, "webhook_format", "notify", "json") as "json" | "text",
 			webhookHeaders: strMap(notifyTable, "webhook_headers", "notify"),
@@ -819,6 +858,9 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): Config {
 		}
 	}
 
+	if (config.supervision.autoArchiveHours < 0) {
+		throw new ConfigError("[supervision] auto_archive_hours must be zero or greater");
+	}
 	if (config.notify.webhookFormat !== "json" && config.notify.webhookFormat !== "text") {
 		throw new ConfigError(`[notify] webhook_format must be "json" or "text" (got "${config.notify.webhookFormat}")`);
 	}

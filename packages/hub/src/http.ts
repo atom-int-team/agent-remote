@@ -60,6 +60,17 @@ export function createHttpServer(opts: HttpOptions): Server {
 			if (route(req, res, url)) return;
 		}
 
+		const filePath = resolveStatic(opts.root, url.pathname);
+		if (!filePath) {
+			send(res, 400, "text/plain", "bad path");
+			return;
+		}
+		const namespace = relative(opts.root, filePath).split(sep, 1)[0];
+		if (namespace === "api") {
+			send(res, 404, "application/json", JSON.stringify({ error: "not found" }));
+			return;
+		}
+
 		// The static tree below is read-only. Routes above may accept other verbs;
 		// nothing after this point may.
 		if (req.method !== "GET" && req.method !== "HEAD") {
@@ -115,14 +126,12 @@ export function createHttpServer(opts: HttpOptions): Server {
 			}
 		}
 
-		const filePath = resolveStatic(opts.root, url.pathname);
-		if (!filePath) {
-			send(res, 400, "text/plain", "bad path");
-			return;
-		}
-
 		let target = filePath;
 		if (!isFile(target)) {
+			if (namespace === "assets") {
+				send(res, 404, "text/plain", "not found");
+				return;
+			}
 			// SPA fallback — deep links and a reloaded home-screen app both land here.
 			target = join(opts.root, "index.html");
 			if (!isFile(target)) {
@@ -210,7 +219,7 @@ function isCompressible(target: string): boolean {
  * Existence on disk is the whole test. The build writes a variant only when it
  * came out smaller than its source, and a dist tree built before precompress
  * existed has none at all — so both cases fall through to the raw file rather
- * than failing. That also keeps the property AGENT.md relies on: files are
+ * than failing. That also preserves live static rebuilds: files are
  * still resolved per request, so rebuilding the client on the VPS is live
  * without restarting the hub.
  *

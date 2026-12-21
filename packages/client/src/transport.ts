@@ -1,3 +1,4 @@
+import type { NativeState } from "./native.js";
 /**
  * WebSocket transport with resume-by-sequence.
  *
@@ -17,6 +18,7 @@ export interface HistoricalStepsMessage {
 	sessionId: string;
 	seq: number;
 	ts?: number;
+	endedAt?: number;
 	from: number;
 	through: number;
 	count: number;
@@ -49,8 +51,11 @@ export interface SshSetupState {
 
 /** One host's link, as the active-tunnels panel reads it. Mirrors the hub. */
 export interface HostStatus {
+	publicHost?: string;
+	hidden?: boolean;
+	native?: boolean;
 	name: string;
-	runner: "local" | "login" | "slurm";
+	runner: "local" | "login" | "slurm" | "mcodex";
 	/** Whether the hub currently holds a tunnel to this host. */
 	connected: boolean;
 	allocationState?: "active" | "unknown" | "released";
@@ -78,23 +83,43 @@ export type PiAuthNotice =
 	| { type: "device_code"; userCode: string; verificationUri: string }
 	| { type: "info"; message: string; links?: Array<{ url: string; label?: string }> }
 	| { type: "progress"; message: string };
+export interface PiSavedAccount {
+ id: string; provider: string; label: string; method: "oauth" | "api_key";
+ identity?: string; status: "connected" | "api_key" | "needs_signin" | "connection_error";
+ inUse?: Array<{ sessionId: string; title: string }>;
+}
+export interface PiAccountSwitch {
+ accountId: string; provider: string; phase: "pending" | "switching";
+ previous: Record<string, string>; previousModel?: string; model?: string; defaultModel?: boolean;
+}
 export interface PiAccountsState {
+ capabilities?: { savedAccounts: true };
+ accounts?: PiSavedAccount[];
+ externalProviders?: string[];
+ defaults?: Record<string, string>;
+ legacy?: Record<string, string>;
 	available: boolean;
 	unavailableReason?: string;
 	version?: string;
 	providers: Array<{ id: string; name: string; credential?: "oauth" | "api_key"; methods: Array<{ id: "oauth" | "api_key"; label: string }> }>;
-	operation?: { id: string; provider: string; running: boolean; message: string; notices: PiAuthNotice[]; prompt?: PiLoginPrompt };
+	operation?: { id: string; provider: string; accountId?: string; running: boolean; message: string; notices: PiAuthNotice[]; prompt?: PiLoginPrompt };
 	error?: string;
 	/** Host/agent pairs running this Pi with the user's own credentials. */
-	hosts?: Array<{ host: string; agent: string }>;
+	hosts?: Array<{ host: string; agent: string; model?: string }>;
 	/** Whether Pi has at least one model it can use. Absent while unknown. */
 	ready?: boolean;
 }
 export type PiAccountAction =
+ | { action: "add"; provider: string; method: "oauth" | "api_key"; label?: string }
+ | { action: "reconnect"; accountId: string }
+ | { action: "rename"; accountId: string; label: string }
+ | { action: "default" | "remove"; accountId: string }
 	| { action: "login"; provider: string; method: "oauth" | "api_key" }
 	| { action: "logout"; provider: string }
 	| { action: "input"; id: string; promptId: string; value: string }
 	| { action: "cancel"; id: string };
+
+type RosterPatch = { type: "sessions_patch"; rows: Array<SessionSummary | [start: number, count: number]> };
 
 export type ServerMessage =
 	| { type: "watches"; enabled: boolean; watches: WatchSummary[]; requestId?: string }
@@ -114,11 +139,13 @@ export type ServerMessage =
 	| { type: "attached"; sessionId: string; since: number; seq: number; gap: boolean; busy: boolean; before?: number; hasOlder?: boolean; trimmed?: boolean }
 	| { type: "prompt_accepted"; requestId?: string; sessionId: string; seq: number }
 	| ({ type: "models" } & ModelInfo)
-	| { type: "error"; message: string; sessionId?: string; requestId?: string }
+	| { type: "error"; message: string; sessionId?: string; requestId?: string; code?: string }
 	| { type: "pong" };
 
 /** One model the agent offers. `id` is `provider/id`. See hub model-prefs.ts. */
 export interface ModelOption {
+	description?: string;
+	isDefault?: boolean;
 	id: string;
 	name: string;
 	provider: string;
@@ -133,6 +160,8 @@ export type ReasoningLevel = "off" | "minimal" | "low" | "medium" | "high" | "xh
 
 /** Everything the picker draws. `available: false` means "type one instead". */
 export interface ModelInfo {
+	/** A usable snapshot; fresh agent metadata will follow with the same requestId. */
+	refreshing?: boolean;
 	sessionId: string;
 	models: ModelOption[];
 	available: boolean;
@@ -167,6 +196,7 @@ export type SessionState = "starting" | "queued" | "running" | "reconnecting" | 
 export type AgentName = string;
 
 export interface CodexHistoryBinding {
+	source?: string;
 	kind: "codex" | "pi";
 	agent?: AgentName;
 	threadId: string;
@@ -174,6 +204,10 @@ export interface CodexHistoryBinding {
 }
 
 export interface CodexThread {
+	resolution?: "unowned" | "owned" | "conflict" | "browse-only";
+	sourceId?: string;
+	ownerSource?: string | null;
+	sources?: Array<{sourceId: string; codexHome?: string; activityAt?: string; aliases?: Array<{sourceId: string; codexHome?: string}>}>;
 	agent?: AgentName;
 	host: string;
 	threadId: string;
@@ -187,6 +221,7 @@ export interface CodexThread {
 export interface ProjectedEntry {
 	seq: number;
 	ts?: number;
+	endedAt?: number;
 	kind: "user" | "assistant" | "thinking" | "tool" | "status" | "notice" | "steps";
 	text: string;
 	from?: number;
@@ -195,7 +230,31 @@ export interface ProjectedEntry {
 	commandCount?: number;
 }
 
+/** Input includes all cached and freshly processed input. */
+export interface TokenUsage {
+	inputTokens: number;
+	cachedInputTokens: number;
+	outputTokens: number;
+}
+
+export interface ContextUsage {
+	lastRequest?: TokenUsage;
+	sessionUsage?: TokenUsage;
+	state: "ready" | "waiting" | "compacting" | "unavailable" | "stale";
+	tokens?: number;
+	contextWindow?: number;
+	model?: string;
+	updatedAt?: number;
+	approximate?: boolean;
+}
+
 export interface SessionSummary {
+	native?: NativeState;
+	publicHost?: string;
+	contextUsage?: ContextUsage;
+ piAccounts?: Record<string, string>;
+ piAccountSwitch?: PiAccountSwitch;
+ piAccountError?: string;
 	task?: TaskInfo;
 	targetCluster?: string;
 	sessionId: string;
@@ -297,6 +356,7 @@ export class Transport {
 		// land in access logs and browser history.
 		const ws = new WebSocket(`${proto}//${location.host}/ws`);
 		this.ws = ws;
+		let roster: SessionSummary[] | undefined;
 
 		ws.onopen = () => {
 			this.handlers.onConnectionState("authenticating");
@@ -309,9 +369,9 @@ export class Transport {
 			// streaming a turn is obviously alive.
 			this.clearProbe();
 
-			let msg: ServerMessage;
+			let msg: ServerMessage | RosterPatch;
 			try {
-				msg = JSON.parse(ev.data as string) as ServerMessage;
+				msg = JSON.parse(ev.data as string) as ServerMessage | RosterPatch;
 			} catch {
 				return;
 			}
@@ -330,12 +390,26 @@ export class Transport {
 						tail: this.tailPending === this.attachedSession,
 					});
 				}
-				this.sendNow({ type: "list" });
+				this.sendNow({ type: "list", rosterPatches: true });
 				for (const queued of this.queue.splice(0)) this.sendNow(queued);
 				this.handlers.onResume?.();
 			}
 
 			this.seen.set(msg.type, (this.seen.get(msg.type) ?? 0) + 1);
+
+			if (msg.type === "sessions_patch") {
+				const previous = roster;
+				if (!previous) return; // A new connection starts with a full list.
+				const sessions = msg.rows.flatMap(row => Array.isArray(row)
+					? previous.slice(row[0], row[0] + row[1]) : [row]);
+				msg = { type: "sessions", sessions };
+			}
+			if (msg.type === "sessions") {
+				roster = msg.sessions;
+				// The view edits titles, status and busy flags optimistically. Keep the
+				// hub's last snapshot as the authoritative base for the next update.
+				msg = { type: "sessions", sessions: roster.map(session => ({ ...session })) };
+			}
 
 			// Track the cursor for anything replayable.
 			if ((msg.type === "event" || msg.type === "status") && typeof msg.seq === "number") {

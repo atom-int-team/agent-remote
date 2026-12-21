@@ -115,8 +115,7 @@ export function nearestLevel(wanted: ReasoningLevel, supported: ReasoningLevel[]
  *
  * This is deliberately provider-specific. `openai-codex` is Pi's
  * ChatGPT/OAuth provider; an `openai/...` entry uses API-key authentication and
- * must not inherit the retirement policy for ChatGPT accounts. Spark is the
- * one older Codex model that remains available to eligible ChatGPT plans.
+ * must not inherit the retirement policy for ChatGPT accounts.
  */
 export function isUnsupportedChatGptCodexModel(model: string): boolean {
 	const ref = splitModel(model);
@@ -125,7 +124,7 @@ export function isUnsupportedChatGptCodexModel(model: string): boolean {
 	return (
 		id === "gpt-5.1" || id.startsWith("gpt-5.1-") ||
 		id === "gpt-5.2" || id.startsWith("gpt-5.2-") ||
-		id === "gpt-5.3-codex" ||
+		id === "gpt-5.3-codex" || id === "gpt-5.3-codex-spark" ||
 		id === "gpt-5.4" || id.startsWith("gpt-5.4-")
 	);
 }
@@ -163,6 +162,8 @@ export function toModelOption(raw: unknown): ModelOption | undefined {
 	}
 	return {
 		id: provider ? `${provider}/${id}` : id,
+		description: typeof m.description === "string" ? m.description : undefined,
+		isDefault: m.isDefault === true || undefined,
 		name: friendlyModelName(typeof m.name === "string" && m.name ? m.name : id),
 		provider,
 		contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,

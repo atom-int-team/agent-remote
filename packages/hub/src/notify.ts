@@ -66,7 +66,7 @@ export function parseSink(raw: string): Sink | undefined {
 
 export interface Notification {
 	/** What happened, so a webhook consumer can switch on it without parsing prose. */
-	event: "session_idle" | "session_dead" | "watch_fired" | "watch_failing" | "watch_recovered" | "watch_expired";
+	event: "session_idle" | "session_input" | "session_dead" | "watch_fired" | "watch_failing" | "watch_recovered" | "watch_expired" | "wake_failing" | "wake_recovered";
 	title: string;
 	body: string;
 	/**
@@ -107,6 +107,19 @@ const BODY_MAX = 400;
 const DEATH_WINDOW_MS = 3_000;
 /** A combined notification names this many sessions, then counts the rest. */
 const DEATH_NAMES = 5;
+/**
+ * First retry after a wake-up could not be delivered; it doubles per failure
+ * up to the ceiling. On 2026-10-10 a retry on every one-second tick sent 351
+ * ssh attempts at a login node that was already refusing connections.
+ */
+const WAKE_RETRY_MS = 30_000;
+const WAKE_RETRY_MAX_MS = 30 * 60_000;
+/** How long to wait after the `failures`-th failed wake delivery in a row, jittered so recipients do not retry in step. */
+export function wakeRetryDelay(failures: number): number {
+	return Math.round(Math.min(WAKE_RETRY_MS * 2 ** (failures - 1), WAKE_RETRY_MAX_MS) * (0.85 + Math.random() * 0.3));
+}
+/** Failed attempts in a row before the user hears that a wake-up is stuck. */
+export const WAKE_FAILURES_BEFORE_ALARM = 3;
 
 interface SessionState {
 	/** Armed at `agent_end`, cancelled by anything that means a new turn. */
@@ -115,6 +128,8 @@ interface SessionState {
 	notified: boolean;
 	/** Log seq when the current turn began — where to read the answer from. */
 	turnStartSeq?: number;
+	/** One notification per native request, including replay after reconnect. */
+	nativeRequests?: Set<string>;
 }
 
 /**
@@ -165,50 +180,103 @@ export class Notifier {
 	private delivered = new Map<string, number>();
 	private inboxFile?: string;
 	private wakeTimer?: NodeJS.Timeout;
-	private flushing = false;
+	/** Per recipient: failed deliveries in a row and when to try again. Persisted, so a restart does not reset the backoff. */
+	private retries = new Map<string, { failures: number; at: number; alarmed?: boolean }>();
+	/** Recipients with a delivery in flight. One unreachable host must not hold up the rest. */
+	private delivering = new Set<string>();
+	/** Queued deliveries still need their conversation, even after a watch fires. */
+	pendingWakeSessionIds(): Set<string> {
+		return new Set([...this.inbox.values()].map(wake => wake.sessionId));
+	}
 	private saveInbox(): void {
 		if (!this.inboxFile) return;
-		writeFileSync(this.inboxFile + ".tmp", JSON.stringify({ pending: [...this.inbox], delivered: [...this.delivered], wakeups: [...this.wakeups] }), { mode: 0o600 });
+		writeFileSync(this.inboxFile + ".tmp", JSON.stringify({ pending: [...this.inbox], delivered: [...this.delivered], wakeups: [...this.wakeups], retries: [...this.retries] }), { mode: 0o600 });
 		renameSync(this.inboxFile + ".tmp", this.inboxFile);
 	}
 	/** Accepted wake-ups are persisted before a watch is marked fired. */
 	private enqueueWake(sessionId: string, notification: Notification): void {
 		const key = createHash("sha256").update(JSON.stringify([sessionId, notification.watchId, notification.event, notification.title, notification.body])).digest("hex");
 		if (this.inbox.has(key) || this.delivered.has(key)) return;
-		this.inbox.set(key, { sessionId, notification, at: this.now() });
+		// "Cannot be checked" that has not reached the agent yet is moot once the
+		// watch answers again. Usually it could not reach it for the same reason:
+		// the agent lives on the host that stopped answering.
+		let moot = false;
+		if (notification.watchId && notification.event !== "watch_failing") {
+			for (const [pending, wake] of this.inbox) {
+				if (wake.sessionId !== sessionId || wake.notification.watchId !== notification.watchId || wake.notification.event !== "watch_failing") continue;
+				this.inbox.delete(pending);
+				moot = true;
+			}
+		}
+		if (!(moot && notification.event === "watch_recovered")) this.inbox.set(key, { sessionId, notification, at: this.now() });
 		this.saveInbox();
 	}
+	/**
+	 * Start every delivery that is due, each on its own.
+	 *
+	 * Resolves when the deliveries started by this call settle, which tests rely
+	 * on; the next tick does not wait for them, so a 45-second ssh timeout on
+	 * one host no longer holds up every other recipient.
+	 */
 	async flushWakeups(): Promise<void> {
-		if (this.flushing) return;
-		this.flushing = true;
+		const started: Promise<void>[] = [];
+		for (const id of new Set([...this.inbox.values()].map(x => x.sessionId))) {
+			if (this.delivering.has(id)) continue;
+			if ((this.retries.get(id)?.at ?? 0) > this.now()) continue;
+			const batch = [...this.inbox].filter(([, x]) => x.sessionId === id);
+			const session = this.registry.get(id);
+			if (!session) { for (const [key] of batch) this.inbox.delete(key); this.retries.delete(id); this.saveInbox(); continue; }
+			if (this.registry.isBusy(id) || session.meta.pendingPrompt) continue;
+			// Batch close completions; do not steer an unrelated active turn.
+			if (this.now() - Math.min(...batch.map(([, x]) => x.at)) < 500) continue;
+			if (!this.allowWakeup(id)) continue;
+			this.delivering.add(id);
+			started.push(this.deliverWake(session, batch).finally(() => this.delivering.delete(id)));
+		}
+		await Promise.all(started);
+	}
+
+	private async deliverWake(session: SessionLog, batch: [string, { sessionId: string; notification: Notification; at: number }][]): Promise<void> {
+		const id = session.meta.sessionId;
+		const name = session.meta.title ?? id.slice(0, 8);
 		try {
-			for (const id of new Set([...this.inbox.values()].map(x => x.sessionId))) {
-				const batch = [...this.inbox].filter(([, x]) => x.sessionId === id);
-				const session = this.registry.get(id);
-				if (!session) { for (const [key] of batch) this.inbox.delete(key); this.saveInbox(); continue; }
-				if (this.registry.isBusy(id) || session.meta.pendingPrompt) continue;
-				// Batch close completions; do not steer an unrelated active turn.
-				if (this.now() - Math.min(...batch.map(([, x]) => x.at)) < 500) continue;
-				if (!this.allowWakeup(id)) continue;
-				try {
-					const selected = batch.slice(0, 20);
-					const text = selected.map(([, x]) => `${x.notification.watchId ? `[${x.notification.watchId}] ` : ""}${x.notification.title}. ${x.notification.body}`).join("\n\n");
-					const prompt = `[automated wake-up from the hub, not the user]\n${text}\nContinue the task. Check all child outcomes and remaining dependencies; report one combined result when ready.`;
-					if (session.meta.createdBy === "agent") this.registry.queuePrompt(id, prompt, "wake");
-					else {
-						if (session.state === "archived" || session.state === "dead") await this.registry.resume(id);
-						await this.registry.prompt(id, prompt, { origin: "wake" });
-					}
-					for (const [key] of selected) { this.inbox.delete(key); this.delivered.set(key, this.now()); }
-				} catch (error) {
-					this.log(`[notify] wake retained for retry: ${(error as Error).message}`);
-					// A failed delivery must not exhaust the hourly budget.
-					this.wakeups.get(id)?.pop();
-				}
-				for (const [key, at] of this.delivered) if (this.now() - at > 7 * 86400_000) this.delivered.delete(key);
-				this.saveInbox();
+			const selected = batch.slice(0, 20);
+			const text = selected.map(([, x]) => `${x.notification.watchId ? `[${x.notification.watchId}] ` : ""}${x.notification.title}. ${x.notification.body}`).join("\n\n");
+			const prompt = `[automated wake-up from the hub, not the user]\n${text}\nContinue the task. Check all child outcomes and remaining dependencies; report one combined result when ready.`;
+			if (session.meta.createdBy === "agent") this.registry.queuePrompt(id, prompt, "wake");
+			else {
+				if (session.state === "archived" || session.state === "dead") await this.registry.resume(id);
+				await this.registry.prompt(id, prompt, { origin: "wake" });
 			}
-		} finally { this.flushing = false; }
+			for (const [key] of selected) { this.inbox.delete(key); this.delivered.set(key, this.now()); }
+			const retry = this.retries.get(id);
+			this.retries.delete(id);
+			if (retry?.alarmed) {
+				await this.deliverToDefault({ event: "wake_recovered", sessionId: id, title: `${name} was woken`, body: `The queued wake-up was delivered after ${retry.failures} failed attempts.` });
+			}
+		} catch (error) {
+			const reason = (error as Error).message;
+			// A failed delivery must not exhaust the hourly budget.
+			this.wakeups.get(id)?.pop();
+			const previous = this.retries.get(id);
+			const failures = (previous?.failures ?? 0) + 1;
+			const retry = { failures, at: this.now() + wakeRetryDelay(failures), alarmed: previous?.alarmed };
+			this.retries.set(id, retry);
+			this.log(`[notify] wake for ${id.slice(0, 8)} retained (attempt ${failures}, next in ${Math.round((retry.at - this.now()) / 1000)}s): ${reason}`);
+			if (!retry.alarmed && failures >= WAKE_FAILURES_BEFORE_ALARM) {
+				retry.alarmed = true;
+				await this.deliverToDefault({
+					event: "wake_failing",
+					sessionId: id,
+					title: `${name} cannot be woken`,
+					body: `${failures} attempts in a row failed: ${reason}. The wake-up is kept and retried, more slowly.`,
+				});
+			}
+		}
+		const cutoff = this.now() - 3_600_000;
+		for (const [key, at] of this.delivered) if (this.now() - at > 7 * 86400_000) this.delivered.delete(key);
+		for (const [sessionId, times] of this.wakeups) if (!times.some(t => t > cutoff)) this.wakeups.delete(sessionId);
+		this.saveInbox();
 	}
 
 	constructor(opts: NotifierOptions) {
@@ -221,6 +289,7 @@ export class Notifier {
 				this.inbox = new Map(saved.pending ?? []);
 				this.delivered = new Map(saved.delivered ?? []);
 				this.wakeups = new Map(saved.wakeups ?? []);
+				this.retries = new Map(saved.retries ?? []);
 			}
 		}
 		this.registry = opts.registry;
@@ -294,6 +363,20 @@ export class Notifier {
 
 		const type = (message.event as { type?: string } | undefined)?.type;
 		const state = this.stateFor(sessionId);
+		if (type === "native_request" || type === "native_state") {
+			const event = message.event as { request?: { id: string | number; generation?: string }; data?: { requests?: Array<{ id: string | number; generation?: string }> } };
+			const requests = type === "native_request" && event.request ? [event.request] : event.data?.requests ?? [];
+			const seen = state.nativeRequests ??= new Set();
+			const unseen = requests.filter(request => !seen.has(`${request.generation ?? ""}:${request.id}`));
+			for (const request of requests) seen.add(`${request.generation ?? ""}:${request.id}`);
+			const session = this.registry.get(sessionId);
+			if (unseen.length && session && !this.presence.isWatched(sessionId)) {
+				void this.deliverToDefault({event: "session_input", sessionId,
+					title: `${session.meta.title ?? session.meta.cwd} needs a response`,
+					body: "Codex is waiting for a decision or answer. Open the shared conversation to review it."});
+			}
+			return;
+		}
 
 		// A turn is starting: cancel any pending "it finished" and let the next
 		// idle period notify again. `user_message` counts because the hub logs it

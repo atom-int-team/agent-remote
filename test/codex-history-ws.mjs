@@ -44,6 +44,10 @@ const registry = {
   list: () => [],
   get: (id) => id === "existing" ? session : undefined,
   isBusy: () => false,
+  ensureAttached: async (sessionId, options) => {
+    calls.push({ op: "ensure-attached", sessionId, options });
+    if (session.meta.native?.handoff) throw new Error("Conversation maintenance is incomplete");
+  },
   codexHistoryPage: async (host, limit, cursor, agent) => {
     calls.push({ op: "list", host, limit, cursor, agent });
     if (host === "bad") throw new Error('unknown host "bad"');
@@ -166,6 +170,20 @@ check("the phone can explicitly resume history", calls.some((call) => call.op ==
 ws.send(JSON.stringify({ type: "codex_history_list", requestId: "bad-1", host: "bad" }));
 const error = await waitFor((m) => m.type === "error" && m.requestId === "bad-1");
 check("history errors stay request-scoped", /unknown host/.test(error?.message ?? ""));
+
+const attachCalls = calls.filter(call => call.op === "ensure-attached").length;
+session.meta.native = { handoff: { id: "move", source: "cnode04", target: "cnode05", phase: "preparing" } };
+const maintenanceStart = messages.length;
+ws.send(JSON.stringify({ type: "attach", sessionId: "existing", since: 42 }));
+ws.send(JSON.stringify({ type: "ping" }));
+await waitFor(() => messages.slice(maintenanceStart).some(m => m.type === "pong"));
+check("maintenance attachment subscribes without reopening the adapter", messages.slice(maintenanceStart).some(m => m.type === "attached") && calls.filter(call => call.op === "ensure-attached").length === attachCalls);
+check("maintenance attachment does not report a writable-attachment error", !messages.slice(maintenanceStart).some(m => m.type === "error"));
+delete session.meta.native.handoff;
+ws.send(JSON.stringify({ type: "attach", sessionId: "existing", since: 42 }));
+await waitFor(() => calls.filter(call => call.op === "ensure-attached").length > attachCalls);
+check("ordinary attachment still opens the adapter", calls.filter(call => call.op === "ensure-attached").length === attachCalls + 1);
+check("view attachment only probes existing compute", calls.filter(call => call.op === "ensure-attached").at(-1)?.options?.probeOnly === true);
 
 ws.close();
 await new Promise((resolve) => wss.close(resolve));

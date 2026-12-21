@@ -79,6 +79,9 @@ check("Codex created on a Pi host starts on its own configured default", models.
 check("the default's reasoning is visible before the child starts", models.reasoning === "medium", JSON.stringify(models));
 check("configured Codex choices are selectable before or during a session", models.models.some((model) => model.id === "openai/gpt-5.6-terra"), JSON.stringify(models.models));
 
+check("both GPT-6.2 models are listed before Codex starts",
+  ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"].every(id => models.models.some(model => model.id === id)));
+
 // Exercise native Pi adoption without starting an agent or allocating a host.
 const piPath = "/home/p/.pi/agent/sessions/project/saved.jsonl";
 const nativeCalls = [];
